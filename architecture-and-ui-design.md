@@ -28,7 +28,7 @@ flowchart LR
 **Why this topology fits an 8-hour take-home**
 - Single Python 3.12 codebase shares `SQLModel` tables, `Alembic` migrations, scraper/cleaner logic, Gemini store client, and `pytest` fixtures between `main.py` and FastAPI.
 - Production on `vps70` stores state in PostgreSQL 16 with a named volume `pg_data`. Standalone grader runs via `docker run -e API_KEY=... <image> main.py` without `DATABASE_URL` fall back automatically to SQLite at `/app/data/state.db` and still exit `0`.
-- Cloudflare Tunnel (`cloudflared`) publishes HTTPS access to both the public job log endpoint (`/api/sync/runs/latest/log`) and the live React demo without opening host ports on `vps70`.
+- The host's Cloudflare Tunnel forwards HTTPS requests for the public job log (`/api/sync/runs/latest/log`) and React app to `127.0.0.1:18070` on `vps70`.
 
 ---
 
@@ -81,8 +81,8 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
 
 ### 3.2 Zendesk scraping, cleaning, and disk persistence (Task 1)
 
-1. **Deterministic pagination and YouTube guarantee:** Query `GET https://support.optisigns.com/api/v2/help_center/en-us/articles.json?per_page=100&include=sections&sort_by=created_at&sort_order=asc`, following `next_page` with `30s` timeout and exponential retry on HTTP `429` (`Retry-After`) and `5xx`. Skip entries where `draft=True` or `body` is null/empty. Map `section_id` to `section_name` from the sideloaded `sections` array.
-2. **Minimum volume and sanity-check coverage:** Collect at least 30 published articles (default cap `MAX_ARTICLES=50`, or `0` for all articles). If the cap excludes the YouTube guide, run one targeted query (`/api/v2/help_center/articles/search.json?query=youtube&locale=en-us`, reading the `"results"` array) and merge matching published articles so the Task 2 question `"How do I add a YouTube video?"` always has ground-truth docs.
+1. **Deterministic pagination and YouTube guarantee:** Query `GET https://support.optisigns.com/api/v2/help_center/en-us/articles.json?per_page=100&include=sections&sort_by=updated_at&sort_order=desc`, following `next_page` with `30s` timeout and exponential retry on HTTP `429` (`Retry-After`) and `5xx`. Skip entries where `draft=True` or `body` is null/empty. Map `section_id` to `section_name` from the sideloaded `sections` array.
+2. **Article selection.** Start with the most recently updated published articles, including the YouTube guide (`360051014713`). Use the targeted Zendesk search when the guide is outside the first page. `MAX_ARTICLES` defaults to 50 for the initial selection. Subsequent runs page through the feed to recheck known articles and discover additions and edits since the last successful non-demo run began. A value of `0` enables a full scan and cleanup.
 3. **Pre-conversion DOM cleanup:** Parse `article["body"]` with BeautifulSoup and decompose `<script>`, `<style>`, `<iframe>`, `<noscript>`, `<svg>`, nav/breadcrumb/ad elements, and HTML comments before calling `markdownify`. Demote any body `<h1>` to `<h2>` so the document keeps one top-level heading. Configure `markdownify` with `code_language_callback` to preserve fenced code languages and keep relative links (`/hc/en-us/...`) unmodified inside the `.md` file.
 4. **Canonical URL and physical `<slug>.md` files:** Use Zendesk's authoritative `article["html_url"]` (never synthesize URLs). Generate an ASCII-safe unique filename `<external_id>-<ascii-slug>.md` (capped to safe length) and write each cleaned article to `{DATA_DIR}/articles/<slug>.md` (overridable via `ARTICLES_DIR`) with UTF-8 LF normalization:
    ```markdown
@@ -96,12 +96,11 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
 
 ### 3.3 Gemini File Search upload, chunking, citations, and Task 2 AI Studio compliance
 
-1. **Pinned SDK and models:** Pin `google-genai>=2.0.0`. Use `GEMINI_MODEL=gemini-4-hydrogen` (or `gemini-3.8-flash`, both Free Tier and File Search supported; avoid deprecated `gemini-2.5-flash`). Create stores with text embedding model `models/gemini-embedding-001` (immutable once created; cheaper than multimodal `gemini-embedding-2` because uploads are pure text Markdown).
+1. The backend pins `google-genai==2.34.0`. The default chat model is `GEMINI_MODEL=gemini-3.1-flash-lite`. New stores use `models/gemini-embedding-001` to embed Markdown.
 2. **Automatic store bootstrap:** Resolve the target store in strict order:
    1. `GEMINI_STORE_NAME` env var if set.
    2. `assistant_configs.file_search_store_name` in DB.
-   3. `client.file_search_stores.list()` matching deterministic `display_name="optibot-kb-store"`.
-   4. `client.file_search_stores.create(config={"display_name": "optibot-kb-store", "embedding_model": "models/gemini-embedding-001"})`, then persist `store.name` to DB and log it.
+   3. Create a dedicated File Search store with display name `optibot-kb-store` and persist its resource name in the database. A display name can match stores used by other projects.
 3. **Chunking strategy and honest chunk logging:** Pass `chunking_config={"white_space_config": {"max_tokens_per_chunk": 400, "max_overlap_tokens": 60}}` to `upload_to_file_search_store` (in Gemini's schema, `white_space_config` counts whitespace-delimited words with a 512-word hard cap). Because Gemini's `UploadToFileSearchStoreResponse` returns only `parent`, `documentName`, `mimeType`, and `sizeBytes` (no chunk count field exists in `Document` or `OperationMetadata`), compute a deterministic local chunk count matching the exact window (`words = len(md.split())`; `0` if `0`, `1` if `words <= 400`, else `ceil((words - 60) / 340)`). Log `Files embedded: N`, `Estimated chunks embedded: M`, and authoritative `sizeBytes` / `activeDocumentsCount`, and explain the formula and 512-word unit transparently in `README.md`.
 4. **Upload compatibility and `custom_metadata`:** Upload the ASCII-named `<slug>.md` file path without forcing `mime_type="text/markdown"` (verify `.md` acceptance in a 1-file live smoke test; if rejected, pass `config={"mime_type": "text/plain", ...}` directly to `upload_to_file_search_store`, or use `files.upload(file=..., config={"mime_type": "text/plain"})` + `file_search_stores.import_file` forwarding `chunking_config` and `custom_metadata`). Attach `custom_metadata`:
    - `{"key": "source_url", "string_value": html_url}`
@@ -109,11 +108,9 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
    - `{"key": "title", "string_value": title}`
    - `{"key": "external_id", "string_value": str(external_id)}`
    - `{"key": "content_hash", "string_value": content_hash}`
+   - `{"key": "optibot_store", "string_value": store.name}`
 5. **Dual-channel citations (fixes Chunk 2+ URL omission):** Query via `client.interactions.create(model=..., store=False, system_instruction=VERBATIM_PROMPT, input=step_history, generation_config={"thinking_level": "low"}, tools=[{"type": "file_search", "file_search_store_names": [store_name]}])` inside a sync FastAPI `def` route (or `asyncio.to_thread`) so Uvicorn's event loop stays non-blocking and chat latency stays well under Cloudflare's 100s timeout. Format stateless multi-turn `step_history` using the May 2026 `Step` schema (`{"type": "user_input", "content": [{"type": "text", "text": ...}]}` and `{"type": "model_output", "content": [{"type": "text", "text": ...}]}`). Parse replies from `interaction.steps` (`step.type == "model_output"` -> `content.type == "text"`). Because Chunk 2+ of long articles no longer contains line 3's `Article URL:`, extract ground-truth URLs from `FileCitation.custom_metadata` on response annotations (falling back to local `articles` DB lookup by `file_name`), merge and deduplicate against any `Article URL:` lines in the model text, validate every URL against `https://support.optisigns.com` / `optisigns.com`, cap at 3 unique URLs, and append missing verified `Article URL:` lines to the final Markdown reply.
-6. **Task 2 Google AI Studio compliance (zero UI drag-and-drop):** Standard Google AI Studio chat UI (`aistudio.google.com`) has no native picker to attach an API-created `fileSearchStores/...` store, and manually dragging `.md` files into AI Studio violates `MANDATORY: API upload is mandatory — no UI drag-and-drop here`. Furthermore, `aistudio.google.com/logs` only persists `store=True` interaction traces on Paid Tier. Therefore:
-   - Never drag-and-drop files in AI Studio UI.
-   - Include `assistant.py` plus a CLI command (`python -m app.services.assistant "How do I add a YouTube video?"`) inside Phase 1 so the Task 2 sanity check runs programmatically against the API-populated `fileSearchStores/...` with the verbatim System Prompt before any UI is built.
-   - Capture screenshots of the verified answer with cited `Article URL:` lines and `file_search_stores.documents.list` proof in Phase 1 (supplementing with the React OptiBot UI screenshot once Phase 2 ships, and optional `store=True` AI Studio log trace only if on Paid Tier). Add one transparent note in `README.md` explaining that Gemini File Search Stores are API-bound to honor the no-drag-and-drop rule.
+6. **Task 2 verification.** Run `python -m app.services.assistant "How do I add a YouTube video?"` against the API-populated store. The [OptiBot answer](docs/optibot-youtube.jpg) uses File Search directly. The [Google AI Studio test](docs/ai-studio-youtube.jpg) uses the same system prompt with a manually supplied function response containing the indexed article’s relevant Markdown and URL.
 
 ### 3.4 Idempotent delta sync and crash recovery (Task 3)
 
@@ -121,19 +118,19 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
    - Startup migrations: blocking `pg_advisory_lock(MIGRATION_LOCK_ID)` (with short `lock_timeout`) on PostgreSQL, or file lock `{DATA_DIR}/migrate.lock` on POSIX SQLite.
    - Sync runs: non-blocking `pg_try_advisory_lock(SYNC_LOCK_ID)` on PostgreSQL, or `{DATA_DIR}/sync.lock` on POSIX SQLite (skip file lock for `:memory:`; guard `fcntl` behind `sys.platform != "win32"` with a `threading.Lock` fallback on Windows local dev and `pytest`).
    - In `POST /api/sync/trigger`, acquire `SYNC_LOCK_ID` on a dedicated `engine.connect()` connection before returning `202 Accepted`, transfer that open connection to the background sync worker, and run `pg_advisory_unlock` + `conn.close()` inside `finally:` (and on any pre-enqueue error). An overlapping manual trigger returns `409 Conflict`; an overlapping cron run logs and exits cleanly.
-2. **Pre-sync remote reconciliation:** Call `client.file_search_stores.documents.list(parent=store_name)` once at start of sync and group documents as `dict[external_id, list[Document]]`. Adopt only `STATE_ACTIVE` documents matching `content_hash` when recovering from a crash or a fresh standalone SQLite file. Queue any stale, duplicate, or `STATE_FAILED` remote documents for that `external_id` for `documents.delete(..., config={"force": True})` after the active row commits.
+2. **Pre-sync remote reconciliation.** List the store’s documents and group managed records by `external_id`. Verify the store marker, source URL and SHA-256 digest on new uploads. For legacy documents, require an exact document name recorded in the database. Adopt an active matching version after interruption and delete superseded versions after committing its replacement.
 3. **Strict skip rule:** Mark an article `SKIPPED` only when `db_article.content_hash == new_hash and db_article.sync_status == "synced" and db_article.remote_file_id`. Previously failed uploads automatically retry on the next run.
 4. **Atomic upload-then-delete swap (`UPDATED`):**
    1. Upload the new `.md` file and poll `client.operations.get(op)` with a `120s` timeout. Check `if op.error: raise ...`, read `new_doc_name = op.response.document_name`, and normalize to `f"{store_name}/documents/{new_doc_name}"` if `"/documents/" not in new_doc_name` (verified in the Pre-flight smoke test).
    2. Persist `content_hash`, `markdown_content`, `remote_file_id=new_doc_name`, `chunk_count`, and `sync_status="synced"` in DB and **commit per article** inside an isolated `try/except` (never update `content_hash` when upload fails).
-   3. Delete the superseded document after DB commit via `client.file_search_stores.documents.delete(name=old_remote_file_id, config={"force": True})` (best-effort, ignore HTTP 404).
+   3. Record superseded document names in `pending_document_deletes` in the same transaction as the updated article. After commit, delete queued documents for the active store. Cancel deletion if an article references the document again. A successful response or HTTP 404 clears the entry. Other failures keep the entry for the next sync.
 5. **Unpublished article cleanup:** Only when the Zendesk fetch completes cleanly with zero pagination errors and `MAX_ARTICLES == 0` (full corpus), delete remote docs whose `external_id` disappeared from Zendesk using `config={"force": True}`.
 6. **Exact log output and secret redaction:** Redact `AIza...`, `key=...`, `postgresql://...`, and bearer tokens before persisting `sync_runs.log_output`, `sync_runs.error_message`, or `sync_run_items.detail` (never store raw stack traces in public fields). Emit to both stdout and DB:
    `Articles fetched: 35 | Added: 2 | Updated: 3 | Skipped: 30 | Uploaded: 5 | Estimated chunks embedded: 31`
 
 ---
 
-## 4. Database schema, migrations, and seed (4 lean tables)
+## 4. Database schema, migrations, and seed
 
 Cutting `chat_sessions` and `chat_messages` removes 2 tables, eliminates cross-visitor session leakage on a public URL, and keeps Phase 1 and Phase 2 inside 8 hours. Chat stays stateless on the server (`POST /api/chat` accepting up to 6 recent turns) with browser `localStorage` history.
 
@@ -141,6 +138,13 @@ Cutting `chat_sessions` and `chat_messages` removes 2 tables, eliminates cross-v
 
 ```mermaid
 erDiagram
+    pending_document_deletes {
+        varchar name PK "Gemini document resource name"
+    }
+    pending_markdown_deletes {
+        varchar slug PK "Superseded Markdown file"
+        varchar content_hash "SHA-256 before rename"
+    }
     articles ||--o{ sync_run_items : "tracked in"
     sync_runs ||--o{ sync_run_items : "contains"
 
@@ -191,7 +195,7 @@ erDiagram
     assistant_configs {
         int id PK
         varchar name UK "default: optibot-default"
-        varchar model_name "default: gemini-4-hydrogen"
+        varchar model_name "default: gemini-3.1-flash-lite"
         varchar file_search_store_name "nullable until bootstrapped"
         varchar embedding_model "default: models/gemini-embedding-001"
         text system_prompt "Verbatim 5-line prompt from PDF"
@@ -205,10 +209,10 @@ erDiagram
 
 ### 4.2 Dialect-portable migrations (`SQLModel` + `Alembic`)
 
-- Use `sa.Integer` on all primary keys (required for SQLite autoincrement) and explicit `sa.Column(sa.BigInteger, unique=True, nullable=False)` on `articles.external_id` (required for 64-bit Zendesk IDs on PostgreSQL).
+- Use `sa.Integer` for generated primary keys and `sa.BigInteger` for 64-bit Zendesk IDs in `articles.external_id`.
 - Use `sa.JSON().with_variant(postgresql.JSONB(), "postgresql")` on `assistant_configs.starter_prompts` so `alembic upgrade head` works identically on PostgreSQL 16 and SQLite.
 - Add `import sqlmodel` to `backend/alembic/script.py.mako` and set `render_as_batch=(dialect == "sqlite")` in `backend/alembic/env.py`.
-- Revision `0001_initial_schema.py` creates all 4 tables plus indexes on `articles.external_id`, `articles.slug`, `articles.content_hash`, `sync_run_items.sync_run_id`, and `sync_runs.started_at`.
+- Revision `0001_initial_schema.py` creates the four application tables and their indexes. Revision `0002_pending_document_deletes.py` tracks superseded Gemini resources by name and renamed Markdown files by slug and hash. The worker reuses active versions on a content rollback and defers matching uploads that Gemini is still indexing.
 - Serialize startup migrations with the blocking `MIGRATION_LOCK_ID` lock (`RUN_MIGRATIONS=true` by default; tested on SQLite inside `pytest`).
 
 ### 4.3 Idempotent seeding (`backend/app/db/seed.py`)
@@ -237,20 +241,17 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 
 | Service | Build / Image | Runtime configuration |
 | :--- | :--- | :--- |
-| `db` | `postgres:16-alpine` | Volume `pg_data`, `POSTGRES_PASSWORD` from `.env`, healthcheck `pg_isready`. No host port exposed. |
-| `api` | `context: .`, `dockerfile: backend/Dockerfile.api` (multi-stage Node 22 + Python 3.12) | `depends_on: { db: { condition: service_healthy } }`. No host port exposed (reachable only over Docker bridge from `cloudflared`). Runs locked `alembic upgrade head` + `seed --mode base`, then `uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips="*"`. Serves compiled `frontend/dist` at `/`. `restart: unless-stopped`. |
-| `job` | `context: .`, `dockerfile: Dockerfile` (`profiles: ["job"]`) | `depends_on: { db: { condition: service_healthy } }`. Runs `python main.py` once and exits `0`. Shares `ARTICLES_DIR` volume (`articles_data`) with `api` if disk inspection is needed. |
-| `cloudflared` | `cloudflare/cloudflared:2025.11.1` (pinned tag) | `tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}` routing public hostname to `http://api:8000`. `restart: unless-stopped`. |
+| `db` | `postgres:16-alpine` | Volume `pg_data`, `POSTGRES_PASSWORD` from `.env`, healthcheck `pg_isready`. Binds to `127.0.0.1:5432`. |
+| `gemini-ssh` | `deploy/Dockerfile.ssh` | The [Compose override](deploy/compose.gemini.yml) forwards Gemini requests through `GEMINI_SSH_HOST`. Both `api` and `job` wait for healthy `db` and `gemini-ssh` services. |
+| `api` | `backend/Dockerfile.api` (Node 22 and Python 3.12) | Runs migrations and seeds the base configuration. One Uvicorn worker serves the API and `frontend/dist` on host address `127.0.0.1:18070`. |
+| `job` | `Dockerfile` (`job` profile) | Runs `python main.py --trigger cron` once. Shares the `articles_data` volume with `api`. |
+| `cloudflared` | `cloudflare/cloudflared:2025.11.1` | The host runs the connector under systemd. Keep the Compose `tunnel` profile disabled on `vps70`. |
 
 ### 5.3 Daily cron schedule and security controls
 
-- **Host `crontab` on `vps70` (with overlap guard, timeout, non-TTY flag, and logrotate):**
-  ```cron
-  0 2 * * * /usr/bin/flock -n /opt/orbit-echo/sync.lock /usr/bin/timeout 900 /usr/bin/docker compose -f /opt/orbit-echo/docker-compose.yml run --rm -T job >> /opt/orbit-echo/logs/sync.log 2>&1
-  ```
-  Configure `/etc/logrotate.d/orbit-echo` with daily rotation and 14-day retention.
-- **Public job log URL (for README Task 3):**
-  - Plain text log: `https://<domain>/api/sync/runs/latest/log` (registered before `/api/sync/runs/{id}`, returns the latest finished run `status IN ('success', 'failed')` plus a short 5-run cron history header, `Content-Type: text/plain; charset=utf-8`, `Cache-Control: no-store`).
+- Follow the [VPS setup](docs/architecture.md) to install the SSH override as `/opt/orbit-echo/docker-compose.override.yml`. Run `mkdir -p /opt/orbit-echo/logs` before installing [deploy/cron](deploy/cron) as `/etc/cron.d/orbit-echo`. The host runs the job daily at 09:00 in `Asia/Ho_Chi_Minh` (02:00 UTC). Compose loads both files from `/opt/orbit-echo`. [Logrotate](deploy/logrotate) keeps 14 daily logs.
+- A missing Gemini key makes the scheduled sync record a failed run and exit with code 1. Use `docker compose run --rm -T job main.py --prepare` to stage Markdown explicitly.
+- `GET /api/sync/runs/latest/log` returns the latest completed run and the five most recent completed cron runs. Each cron entry includes added, updated, skipped and uploaded counts. The response uses `text/plain` and `Cache-Control: no-store`.
 - **Public tunnel security:**
   - `POST /api/chat`: rate-limited per client using `CF-Connecting-IP` (fallback `request.client.host` in local dev) with `--workers 1` (`20 req/min/IP`), plus a global daily cap (`200 req/day`). Pydantic strictly validates `message` (`<= 1000` chars), `history` (`<= 6` turns, `role: Literal["user", "model"]`, per-turn `content <= 2000` chars), and total request text `<= 8000` chars.
   - `POST /api/sync/trigger`: returns `202 Accepted` with `{"run_id": ...}` via FastAPI `BackgroundTasks` (never blocks past Cloudflare's 100s timeout) and `409 Conflict` when locked. Protected by `X-Admin-Key` verified with `hmac.compare_digest` (fails closed with `503` when `ADMIN_API_KEY` is unset).
@@ -267,7 +268,7 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 <cryptic-repo-name>/                # Example: orbit-echo (no "optisigns" anywhere)
 ├── main.py                         # Daily job entrypoint (exits 0)
 ├── Dockerfile                      # Standalone daily job (ENTRYPOINT python, CMD main.py)
-├── docker-compose.yml              # vps70 stack: db + api + job + cloudflared
+├── docker-compose.yml              # db + api + job, optional Cloudflare tunnel
 ├── .env.sample                     # Template env vars, zero secrets
 ├── README.md                       # Strictly <= 1 page (all 5 PDF items)
 ├── docs/
@@ -281,7 +282,8 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │   │   ├── env.py                  # render_as_batch on SQLite
 │   │   ├── script.py.mako          # includes import sqlmodel
 │   │   └── versions/
-│   │       └── 0001_initial_schema.py
+│   │       ├── 0001_initial_schema.py
+│   │       └── 0002_pending_document_deletes.py
 │   └── app/
 │       ├── config.py               # AliasChoices(GEMINI_API_KEY, GOOGLE_API_KEY, API_KEY)
 │       ├── api/
@@ -293,7 +295,7 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │       │       └── chat.py         # Stateless POST /api/chat
 │       ├── db/
 │       │   ├── session.py          # Postgres + SQLite WAL/FK pragmas + advisory/file locks
-│       │   ├── models.py           # 4 SQLModel tables
+│       │   ├── models.py           # SQLModel tables
 │       │   ├── seed.py             # --mode base | demo (blocked in production)
 │       │   └── fixtures/           # 3 sample .md files for local demo mode only
 │       └── services/
@@ -412,7 +414,7 @@ To stay inside 8 hours while preserving the authentic OptiBot look from PDF page
 | Articles Fetched       | Delta Uploaded         | Skipped (Unchanged)    | Est. Chunks Embedded   |
 | 35                     | 5  (+2 Added, ~3 Upd)  | 30                     | 214                    |
 +------------------------+------------------------+------------------------+------------------------+
-| Daily Cron: 02:00 UTC on vps70               [Copy Public Log URL]            [Run Delta Sync]    |
+| Daily Cron: 09:00 ICT (02:00 UTC)            [Copy Public Log URL]            [Run Delta Sync]    |
 +-----------------------------------------+---------------------------------------------------------+
 | Run History                             | Run #12 Log Output (2026-12-18 02:00:04 UTC · Exit 0)   |
 |  #12  CRON   Success   +2  ~3  =30      | ------------------------------------------------------- |
@@ -460,6 +462,6 @@ To stay inside 8 hours while preserving the authentic OptiBot look from PDF page
 | Checkpoint | Trigger step | Exact inputs the model must ask the user for | If not ready yet |
 | :--- | :--- | :--- | :--- |
 | **CP-1 (Pre-flight / Live Gemini Smoke Test)** | Before running the 1-file Gemini File Search upload or first live `main.py` sync | 1. Confirm `GEMINI_API_KEY` (or `API_KEY`) from `aistudio.google.com` is placed in local `.env` (prefer user editing `.env` directly over pasting raw secrets in chat).<br>2. Optional `GEMINI_STORE_NAME` if reusing an existing File Search Store (leave blank to auto-create `optibot-kb-store`).<br>3. Confirm Task 0 warm-up on free `optisigns.com` trial is complete. | Build Phase 1 code, Alembic migrations, `seed --mode base`, and mocked `pytest` suite offline; pause before live Gemini upload. |
-| **CP-2 (Phase 1 Deployment on `vps70`)** | Before deploying Docker Compose, Cloudflare Tunnel, and `crontab` on `vps70` | 1. `CLOUDFLARE_TUNNEL_TOKEN` from Cloudflare Zero Trust Dashboard and the public HTTPS hostname mapped to `http://api:8000` (needed for README daily log URL).<br>2. `POSTGRES_PASSWORD` and `ADMIN_API_KEY` (or ask permission for the model to generate strong random values into `vps70`'s `.env`).<br>3. Deployment confirmation and `vps70` SSH access (or confirm whether the user will run `docker compose up -d` and install `crontab` manually on `vps70`). | Verify standalone `docker build` + `docker run -e API_KEY=... <image> main.py` locally and generate exact copy-paste deploy commands for `vps70`. |
+| **CP-2 (Phase 1 Deployment on `vps70`)** | Before deploying Docker Compose, Cloudflare Tunnel, and `crontab` on `vps70` | 1. The host's Cloudflare connector maps the public HTTPS hostname to `http://127.0.0.1:18070`. The [SSH override](docs/architecture.md) uses `GEMINI_SSH_HOST`.<br>2. `POSTGRES_PASSWORD` and `ADMIN_API_KEY` (or ask permission for the model to generate strong random values into `vps70`'s `.env`).<br>3. Deployment confirmation and `vps70` SSH access (or confirm whether the user will run `docker compose up -d` and install `crontab` manually on `vps70`). | Verify standalone `docker build` + `docker run -e API_KEY=... <image> main.py` locally and generate exact copy-paste deploy commands for `vps70`. |
 | **CP-3 (Phase 2 Live UI & Sanity Check)** | Before locking screenshots for `README.md` | 1. Confirm the live `POST /api/chat` answer and citations for `"How do I add a YouTube video?"` (both CLI output and React UI) match expectations.<br>2. If testing `[Run Delta Sync]` from the UI, remind the user to enter `ADMIN_API_KEY` in the in-memory modal (never set `VITE_*`). | Keep Phase 1 CLI + `documents.list` screenshots as fallback deliverable. |
 | **CP-4 (Phase 3 Repo & Submission)** | Before creating/pushing GitHub repo and finalizing submission links | 1. Chosen cryptic GitHub repository name (for example `orbit-echo` or `pulse-index`; verify no `optisigns` in name, description, or topics) and remote URL.<br>2. Explicit confirmation before `git commit` / `git push`.<br>3. Demo video URL (per recruitment email) if embedding or referencing it in submission notes. | Leave changes uncommitted locally and output the final verification checklist. |
