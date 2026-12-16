@@ -12,6 +12,11 @@ def now() -> datetime:
     return datetime.now(UTC)
 
 
+def in_store(column, store_name: str):
+    prefix = store_name + "/documents/"
+    return sa.func.substr(column, 1, len(prefix)) == prefix
+
+
 Trigger = Literal["cron", "manual", "cli", "demo"]
 
 
@@ -33,6 +38,17 @@ class Article(SQLModel, table=True):
     sync_status: str = "pending"
     created_at: datetime = Field(default_factory=now)
     updated_at: datetime = Field(default_factory=now)
+
+
+class PendingDocumentDelete(SQLModel, table=True):
+    __tablename__ = "pending_document_deletes"
+    name: str = Field(primary_key=True)
+
+
+class PendingMarkdownDelete(SQLModel, table=True):
+    __tablename__ = "pending_markdown_deletes"
+    slug: str = Field(primary_key=True)
+    content_hash: str = Field(max_length=64)
 
 
 class SyncRun(SQLModel, table=True):

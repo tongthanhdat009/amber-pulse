@@ -6,7 +6,7 @@ from sqlalchemy import Engine
 from sqlmodel import Session, select
 
 from app.config import Settings
-from app.db.models import Article, AssistantConfig, SyncRun, SyncRunItem, now
+from app.db.models import Article, AssistantConfig, SyncRun, SyncRunItem, in_store, now
 from app.db.session import MIGRATION_LOCK_ID, database, lock, migrate
 
 
@@ -25,9 +25,7 @@ def chat_ready(
         select(Article.id)
         .where(
             Article.sync_status == "synced",
-            Article.remote_file_id.startswith(
-                config.file_search_store_name + "/documents/"
-            ),
+            in_store(Article.remote_file_id, config.file_search_store_name),
         )
         .limit(1)
     ).first()
@@ -40,6 +38,8 @@ def seed_base(session: Session, settings: Settings):
     if existing:
         config.id = existing.id
         config.file_search_store_name = existing.file_search_store_name
+        config.max_tokens_per_chunk = existing.max_tokens_per_chunk
+        config.max_overlap_tokens = existing.max_overlap_tokens
     if settings.gemini_store_name:
         config.file_search_store_name = settings.gemini_store_name
     session.merge(config)

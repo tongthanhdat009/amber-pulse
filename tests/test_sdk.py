@@ -65,6 +65,19 @@ def test_sdk_roundtrip(settings, engine, respx_mock):
             "max_tokens_per_chunk": 400,
             "max_overlap_tokens": 60,
         }
+        respx_mock.get(url__regex=r".*/fileSearchStores/demo/documents.*").respond(
+            json={
+                "documents": [
+                    {
+                        "name": name,
+                        "state": "STATE_ACTIVE",
+                        "customMetadata": body["customMetadata"],
+                    }
+                ]
+            }
+        )
+        recovered = Store(client, config).inventory(set())
+        assert recovered[doc.external_id][0].name == name
         session.add(
             Article(**doc.model_dump(), sync_status="synced", remote_file_id=name)
         )

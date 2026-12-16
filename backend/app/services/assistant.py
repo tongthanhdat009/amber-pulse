@@ -8,7 +8,7 @@ from google.genai._interactions import APIStatusError, APITimeoutError
 from sqlmodel import Session, select
 
 from app.config import Settings
-from app.db.models import Article, AssistantConfig
+from app.db.models import Article, AssistantConfig, in_store
 from app.db.seed import config_row
 from app.db.session import database
 from app.services.cleaner import valid_url
@@ -191,9 +191,7 @@ def finalize_answer(
     rows = session.exec(
         select(Article).where(
             Article.sync_status == "synced",
-            Article.remote_file_id.startswith(
-                config.file_search_store_name + "/documents/"
-            ),
+            in_store(Article.remote_file_id, config.file_search_store_name),
             (Article.source_url.in_(urls))
             | (Article.slug.in_(slugs))
             | (Article.remote_file_id.in_(filenames)),

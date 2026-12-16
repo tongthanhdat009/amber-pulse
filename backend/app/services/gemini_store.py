@@ -1,3 +1,4 @@
+import re
 import time
 from collections import defaultdict
 from math import ceil
@@ -8,7 +9,7 @@ from google.genai import errors, types
 
 from app.config import Settings
 from app.db.models import AssistantConfig
-from app.services.cleaner import Document
+from app.services.cleaner import Document, valid_url
 
 STORE_LABEL = "optibot-kb-store"
 
@@ -35,6 +36,10 @@ def metadata(doc: types.Document) -> dict:
 
 class Store:
     def __init__(self, client, config: AssistantConfig):
+        if not 0 <= config.max_overlap_tokens < config.max_tokens_per_chunk:
+            raise ValueError(
+                "Chunk overlap must be nonnegative and smaller than the window"
+            )
         self.client = client
         self.stores = client.file_search_stores
         self.window = {
@@ -43,46 +48,72 @@ class Store:
         }
         self.name = config.file_search_store_name
         if not self.name:
-            target = next(
-                (s for s in self.stores.list() if s.display_name == STORE_LABEL), None
+            target = self.stores.create(
+                config={
+                    "display_name": STORE_LABEL,
+                    "embedding_model": config.embedding_model,
+                }
             )
-            if target is None:
-                target = self.stores.create(
-                    config={
-                        "display_name": STORE_LABEL,
-                        "embedding_model": config.embedding_model,
-                    }
-                )
             self.name = target.name
         if not self.name:
             raise ValueError("No store name returned")
 
-    def inventory(self) -> dict[int, list[types.Document]]:
+    def chunk_estimate(self, md: str) -> int:
+        return chunk_estimate(
+            md, self.window["max_tokens_per_chunk"], self.window["max_overlap_tokens"]
+        )
+
+    def inventory(self, known_names: set[str]) -> dict[int, list[types.Document]]:
         grouped = defaultdict(list)
-        for doc in self.stores.documents.list(parent=self.name):
+        prefix = self.name + "/documents/"
+        documents = {
+            doc.name: doc
+            for doc in self.stores.documents.list(parent=self.name)
+            if doc.name and doc.name.startswith(prefix)
+        }
+        for name in known_names - documents.keys():
+            if not name.startswith(prefix):
+                continue
+            try:
+                doc = self.stores.documents.get(name=name)
+            except errors.ClientError as exc:
+                if exc.code == 404:
+                    continue
+                raise
+            if doc.name != name:
+                raise ValueError("Unexpected document returned by Gemini")
+            documents[name] = doc
+        for doc in documents.values():
             fields = metadata(doc)
             external = fields.get("external_id") or ""
-            if (
-                external.isdigit()
-                and fields.get("content_hash")
-                and doc.name
-                and doc.name.startswith(self.name + "/documents/")
-            ):
-                grouped[int(external)].append(doc)
+            digest = fields.get("content_hash") or ""
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", external) or not digest:
+                continue
+            if "optibot_store" in fields:
+                if (
+                    fields["optibot_store"] != self.name
+                    or not valid_url(fields.get("source_url"))
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                ):
+                    continue
+            elif doc.name not in known_names:
+                continue
+            grouped[int(external)].append(doc)
         return grouped
 
     def upload(self, article: Document, path: Path) -> str:
+        fields = {
+            "source_url": article.source_url,
+            "slug": article.slug,
+            "title": article.title,
+            "external_id": str(article.external_id),
+            "content_hash": article.content_hash,
+            "optibot_store": self.name,
+        }
         config = {
             "display_name": path.name,
             "custom_metadata": [
-                {"key": key, "string_value": str(getattr(article, key))}
-                for key in (
-                    "source_url",
-                    "slug",
-                    "title",
-                    "external_id",
-                    "content_hash",
-                )
+                {"key": key, "string_value": value} for key, value in fields.items()
             ],
             "chunking_config": {"white_space_config": self.window},
         }
