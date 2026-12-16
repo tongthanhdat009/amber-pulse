@@ -1,0 +1,31 @@
+# VPS deployment
+
+[Design and API contract](../architecture-and-ui-design.md) · [PostgreSQL and SSH setup](vps70-db-ssh-tunnel.md)
+
+Use `/opt/orbit-echo` on vps70. Keep the existing `pg_data` volume. Store the PostgreSQL password, admin key and Gemini key in the server's mode-600 `.env`. The database and API bind to loopback on ports 5432 and 18070. The host's systemd service manages the existing Cloudflare connector and its credentials.
+
+### Gemini access through brain-vps
+
+The API and daily worker use `GEMINI_MODEL=gemini-3.1-flash-lite`. Set `GEMINI_SSH_HOST` in the VPS `.env` to the verified SSH address of brain-vps. On vps70, install [the Compose override](../deploy/compose.gemini.yml) as `/opt/orbit-echo/docker-compose.override.yml` alongside the base file. Keep [Dockerfile.ssh](../deploy/Dockerfile.ssh) under `deploy/`. Compose loads the override for both the API and cron.
+
+The Docker network resolves `generativelanguage.googleapis.com` to `gemini-ssh`. SSH forwards port 443 to that same hostname from brain-vps. The Gemini SDK verifies Google's TLS certificate end to end. Docker restarts the SSH client on exit, and SSH keepalives detect a lost connection.
+
+The forwarding container reads `id_ed25519` and the pinned `known_hosts` from `/etc/orbit-echo/ssh` on vps70 as UID 17870. The directory is mode 700 and both files are mode 600. On brain-vps, the `optibot-forward` account accepts its dedicated public key from the vps70 address only. The SSH server restricts this account to local forwarding to `generativelanguage.googleapis.com:443` and disables login sessions.
+
+To check the tunnel, run `docker compose ps gemini-ssh`, then ask the YouTube question in [OptiBot](https://optibot.jadt.io.vn) and open **Inspect .md**. The expected article ID is `360051014713`.
+
+### Services and schedule
+
+1. Build with `docker compose build api job`. Start the private services with `docker compose up -d db api`.
+2. Run `docker compose run --rm -T job main.py --prepare` to stage articles. With a configured key, run `docker compose run --rm -T job main.py` twice and check the second upload count. The worker uses the configured store or creates a dedicated store. Only use `MAX_ARTICLES=0` with a dedicated store. A complete scan removes superseded and unpublished documents.
+3. Install `deploy/cron` into `/etc/cron.d/orbit-echo` and `deploy/logrotate` into `/etc/logrotate.d/orbit-echo` with mode 0644. The VPS uses Asia/Ho_Chi_Minh. At 09:00 local time the worker takes a lock and runs for up to 900 seconds. Without a Gemini key it stages Markdown only. Read `logs/sync.log` for preparation output. The API lists full sync runs only.
+4. The published application route for `optibot.jadt.io.vn` points to `http://127.0.0.1:18070`. Leave the Compose `tunnel` profile disabled on this host. Check [health](https://optibot.jadt.io.vn/api/health) and [latest log](https://optibot.jadt.io.vn/api/sync/runs/latest/log). Health checks database and index readiness. Test Gemini connectivity by asking a question.
+5. Use one Uvicorn worker for the in-memory chat limits. Restarting the process resets the counters. Enter the admin key only in the sync dialog.
+
+For a private preview from PowerShell, forward the host's loopback port.
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18000:127.0.0.1:18070 vps70
+```
+
+Open [OptiBot](http://127.0.0.1:18000). For offline UI fixtures use a separate development SQLite database and `python -m app.db.seed --mode demo`.

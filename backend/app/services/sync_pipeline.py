@@ -1,0 +1,243 @@
+import re
+from contextlib import ExitStack
+from pathlib import Path
+
+import httpx
+from google.genai.errors import APIError
+from sqlalchemy import Engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session, select
+
+from app.config import Settings
+from app.db.models import Article, SyncRun, SyncRunItem, Trigger, now
+from app.db.seed import config_row
+from app.db.session import SYNC_LOCK_ID, lock
+from app.services.cleaner import Document
+from app.services.gemini_store import Store, chunk_estimate, get_client, metadata
+from app.services.scraper import scrape
+
+SYNC_ERRORS = (
+    OSError,
+    httpx.HTTPError,
+    APIError,
+    SQLAlchemyError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+)
+
+
+def redact(text: str | None) -> str:
+    return re.sub(
+        r"(?i)AQ\.[\w-]+|AIza[\w-]+|(?:api[_-]?)?key\s*=\s*\S+|postgres(?:ql)?(?:\+psycopg)?://\S+|bearer\s+\S+",
+        "[redacted]",
+        text or "",
+    )
+
+
+def summary(run: SyncRun):
+    return (
+        f"Articles fetched: {run.articles_fetched} | Added: {run.added_count} | Updated: {run.updated_count}"
+        f" | Skipped: {run.skipped_count} | Uploaded: {run.uploaded_count}"
+        f" | Estimated chunks embedded: {run.chunks_embedded}"
+    )
+
+
+def reserve(
+    engine: Engine, settings: Settings, trigger: Trigger
+) -> tuple[int, ExitStack]:
+    with ExitStack() as stack:
+        stack.enter_context(lock(engine, settings, SYNC_LOCK_ID))
+        with Session(engine, expire_on_commit=False) as session:
+            for stale in session.exec(
+                select(SyncRun).where(SyncRun.status == "running")
+            ):
+                stale.status = "failed"
+                stale.finished_at = now()
+                stale.error_message = "Previous worker interrupted"
+                stale.log_output = summary(stale)
+            run = SyncRun(trigger_type=trigger)
+            session.add(run)
+            session.commit()
+            return run.id, stack.pop_all()
+
+
+def sync_article(
+    session: Session,
+    run: SyncRun,
+    doc: Document,
+    directory: Path,
+    store: Store,
+    remote: list,
+) -> int:
+    row = session.exec(
+        select(Article).where(Article.external_id == doc.external_id)
+    ).one_or_none()
+    active = [
+        item.name
+        for item in remote
+        if item.state == "STATE_ACTIVE"
+        and metadata(item).get("content_hash") == doc.content_hash
+    ]
+    current = (
+        row
+        and row.remote_file_id in active
+        and row.sync_status == "synced"
+        and row.content_hash == doc.content_hash
+    )
+    try:
+        path = doc.write(directory)
+        if current:
+            name = row.remote_file_id
+            action = "skipped"
+        else:
+            name = active[0] if active else store.upload(doc, path)
+            action = "updated" if row and row.remote_file_id else "added"
+        if row is None:
+            row = Article(**doc.model_dump())
+            session.add(row)
+        elif not current:
+            row.sqlmodel_update(doc.model_dump())
+        row.zendesk_updated_at = doc.zendesk_updated_at
+        row.section_name = doc.section_name
+        row.chunk_count = chunk_estimate(doc.markdown_content)
+        row.sync_status = "synced"
+        row.remote_file_id = name
+        if not current:
+            row.updated_at = now()
+        session.flush()
+        if not active:
+            run.uploaded_count += 1
+            run.chunks_embedded += row.chunk_count
+        if action == "skipped":
+            run.skipped_count += 1
+        elif action == "added":
+            run.added_count += 1
+        else:
+            run.updated_count += 1
+        session.add(
+            SyncRunItem(
+                sync_run_id=run.id,
+                article_id=row.id,
+                action=action,
+                content_hash=doc.content_hash,
+                chunks_count=row.chunk_count,
+                detail=doc.slug,
+            )
+        )
+        session.commit()
+    except SYNC_ERRORS as exc:
+        session.rollback()
+        existing = session.exec(
+            select(Article).where(Article.external_id == doc.external_id)
+        ).one_or_none()
+        if not existing:
+            existing = Article(
+                **doc.model_dump(exclude={"content_hash"}), content_hash=""
+            )
+            session.add(existing)
+        existing.sync_status = "failed"
+        session.flush()
+        session.add(
+            SyncRunItem(
+                sync_run_id=run.id,
+                article_id=existing.id,
+                action="failed",
+                content_hash=doc.content_hash,
+                detail=redact(f"{doc.slug} ({type(exc).__name__})"),
+            )
+        )
+        session.commit()
+        return 1
+
+    failures = 0
+    for item in remote:
+        if item.name != name:
+            try:
+                store.delete(item.name)
+            except SYNC_ERRORS:
+                failures += 1
+    return failures
+
+
+def apply_delta(
+    session: Session,
+    run: SyncRun,
+    settings: Settings,
+    docs: list[Document],
+    store: Store,
+):
+    inventory = store.inventory()
+    errors = 0
+    for doc in docs:
+        errors += sync_article(
+            session,
+            run,
+            doc,
+            settings.articles,
+            store,
+            inventory.pop(doc.external_id, []),
+        )
+    if settings.max_articles == 0 and not errors and len(docs) >= 30:
+        live = {doc.external_id for doc in docs}
+        for remote in inventory.values():
+            for item in remote:
+                store.delete(item.name)
+        for outdated in session.exec(select(Article).where(Article.external_id > 0)):
+            if outdated.external_id not in live:
+                session.delete(outdated)
+        session.commit()
+    return errors
+
+
+def execute(engine: Engine, settings: Settings, run_id: int, lease: ExitStack) -> bool:
+    with lease, Session(engine, expire_on_commit=False) as session:
+        run = session.get(SyncRun, run_id)
+        details = []
+        stage = "Configuration"
+        try:
+            config = config_row(session)
+            with get_client(settings) as client:
+                stage = "Zendesk fetch"
+                docs = scrape(settings.max_articles)
+                run.articles_fetched = len(docs)
+                session.commit()
+                stage = "File Search store"
+                store = Store(client, config)
+                config.file_search_store_name = store.name
+                session.commit()
+                details.append(f"Store: {store.name}")
+                stage = "Delta sync"
+                failures = apply_delta(session, run, settings, docs, store)
+                if failures:
+                    run.error_message = f"{failures} upload or cleanup failures"
+                stage = "Store metrics"
+                details.append(store.stats())
+        except SYNC_ERRORS as exc:
+            session.rollback()
+            run.error_message = redact(f"{stage} failed ({type(exc).__name__})")
+        run.status = "failed" if run.error_message else "success"
+        run.finished_at = now()
+        details.extend([summary(run), f"Files embedded: {run.uploaded_count}"])
+        if run.error_message:
+            details.append(run.error_message)
+        run.log_output = redact("\n".join(details))
+        session.commit()
+        print(run.log_output, flush=True)
+        return run.status == "success"
+
+
+def prepare(engine: Engine, settings: Settings):
+    with lock(engine, settings, SYNC_LOCK_ID), Session(engine) as session:
+        docs = scrape(settings.max_articles)
+        for doc in docs:
+            doc.write(settings.articles)
+            row = session.exec(
+                select(Article).where(Article.external_id == doc.external_id)
+            ).one_or_none()
+            if not row:
+                session.add(Article(**doc.model_dump()))
+            elif not row.remote_file_id:
+                row.sqlmodel_update(doc.model_dump())
+        session.commit()
+        print(f"Prepared {len(docs)} Markdown articles")

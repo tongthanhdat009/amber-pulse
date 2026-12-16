@@ -1,0 +1,8 @@
+/opt/orbit-echo/logs/sync.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    create 0600 root root
+}

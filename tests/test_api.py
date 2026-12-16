@@ -1,0 +1,183 @@
+import json
+
+from app.api.main import create_app
+from app.db.models import Article, SyncRun, now
+from app.db.session import SYNC_LOCK_ID, lock
+from fastapi.testclient import TestClient
+from google.genai._interactions import APIError as InteractionError
+from httpx import Request
+from pydantic import SecretStr
+from sqlmodel import Session
+
+
+def test_logs_and_permissions(settings):
+    with TestClient(create_app(settings)) as c:
+        with Session(c.app.state.engine) as session:
+            session.add(
+                SyncRun(
+                    trigger_type="cron",
+                    status="success",
+                    finished_at=now(),
+                    log_output="ok key=secret Bearer secret postgresql+psycopg://secret AIzasecret AQ.secret",
+                )
+            )
+            session.add(SyncRun(trigger_type="manual", status="running"))
+            session.commit()
+        response = c.get("/api/sync/runs/latest/log")
+        assert (
+            response.status_code == 200
+            and "ok" in response.text
+            and "secret" not in response.text
+        )
+        assert response.headers["cache-control"] == "no-store"
+        assert "secret" not in c.get("/api/sync/runs/1").text
+        assert c.post("/api/sync/trigger").status_code == 503
+        settings.admin_api_key = SecretStr("test")
+        settings.api_key = SecretStr("offline")
+        assert c.post("/api/sync/trigger").status_code == 403
+        with lock(c.app.state.engine, settings, SYNC_LOCK_ID):
+            assert (
+                c.post("/api/sync/trigger", headers={"X-Admin-Key": "test"}).status_code
+                == 409
+            )
+
+
+def test_chat_limit_and_trigger(settings, monkeypatch):
+    settings.app_env = "production"
+    settings.gemini_store_name = "fileSearchStores/test"
+    settings.admin_api_key = SecretStr("admin")
+    settings.api_key = SecretStr("test")
+    monkeypatch.setattr(
+        "app.api.routes.chat.answer",
+        lambda *a: {"content_markdown": "ok", "citations": []},
+    )
+    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s: Session())
+    monkeypatch.setattr("app.services.sync_pipeline.get_client", lambda s: Session())
+    monkeypatch.setattr(
+        "app.services.sync_pipeline.scrape",
+        lambda n: (_ for _ in ()).throw(ValueError()),
+    )
+    with TestClient(create_app(settings)) as c:
+        assert not c.get("/api/health").json()["chat_ready"]
+        assert c.post("/api/chat", json={"message": "test"}).status_code == 503
+        with Session(c.app.state.engine) as session:
+            session.add(
+                Article(
+                    external_id=1,
+                    slug="first",
+                    title="Test",
+                    source_url="https://optisigns.com/test",
+                    remote_file_id="fileSearchStores/test/documents/first",
+                    content_hash="0" * 64,
+                    markdown_content="Content",
+                    sync_status="synced",
+                )
+            )
+            session.commit()
+        assert c.get("/api/config/assistant").json()["chat_ready"]
+        assert c.post("/api/chat", json={"message": "x" * 1001}).status_code == 422
+
+        def unavailable(*args):
+            raise InteractionError(
+                "Private provider message",
+                Request("POST", "https://example.com"),
+                body={},
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr("app.api.routes.chat.answer", unavailable)
+            r = c.post(
+                "/api/chat",
+                json={"message": "test"},
+                headers={"CF-Connecting-IP": "127.0.0.2"},
+            )
+            assert r.status_code == 502
+            assert "Private provider message" not in r.text
+        for i in range(21):
+            r = c.post("/api/chat", json={"message": "test"})
+            assert r.status_code == (200 if i < 20 else 429)
+        for i in range(2):
+            r = c.post("/api/sync/trigger", headers={"X-Admin-Key": "admin"})
+            assert r.status_code == 202
+            assert (
+                c.get("/api/sync/runs/" + str(r.json()["run_id"])).json()["status"]
+                == "failed"
+            )
+
+
+def test_streaming_chat(settings, respx_mock):
+    settings.gemini_store_name = "fileSearchStores/test"
+    settings.api_key = SecretStr("test")
+    headers = {"Accept": "text/event-stream"}
+    payload = {"message": "How?"}
+    upstream = respx_mock.post(url__regex=r".*/interactions.*")
+    url = "https://support.optisigns.com/guide"
+
+    def delta(kind, **data):
+        return {"event_type": "step.delta", "index": 1, "delta": {"type": kind, **data}}
+
+    def send(client, events):
+        upstream.respond(
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(e)}\n\n" for e in events),
+        )
+        response = client.post("/api/chat", json=payload, headers=headers)
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert "no-transform" in response.headers["cache-control"]
+        assert "private" not in response.text
+        lines = [
+            line for line in response.text.splitlines() if line.startswith("data: ")
+        ]
+        return [json.loads(line[6:]) for line in lines]
+
+    with TestClient(create_app(settings)) as c:
+        assert c.post("/api/chat", json=payload, headers=headers).status_code == 503
+        with Session(c.app.state.engine) as session:
+            session.add(
+                Article(
+                    external_id=1,
+                    slug="first",
+                    title="Guide",
+                    source_url=url,
+                    remote_file_id="fileSearchStores/test/documents/a",
+                    content_hash="0" * 64,
+                    markdown_content="Guide",
+                    sync_status="synced",
+                )
+            )
+            session.commit()
+        events = [
+            {"event_type": "step.start", "index": 0, "step": {"type": "thought"}},
+            {
+                "event_type": "step.delta",
+                "index": 0,
+                "delta": {"type": "text", "text": "private"},
+            },
+            {
+                "event_type": "step.start",
+                "index": 1,
+                "step": {"type": "model_output", "content": []},
+            },
+            delta("text", text="Xin\n"),
+            delta("text", text="chào"),
+            delta(
+                "text_annotation_delta",
+                annotations=[
+                    {"type": "file_citation", "custom_metadata": {"source_url": url}}
+                ],
+            ),
+            {
+                "event_type": "interaction.completed",
+                "interaction": {"id": "test", "status": "completed"},
+            },
+        ]
+        data = send(c, events)
+        assert data[:2] == [{"text": "Xin\n"}, {"text": "chào"}]
+        assert data[2] == {
+            "content_markdown": "Xin\nchào\n\nArticle URL: " + url,
+            "citations": [{"url": url, "title": "Guide", "slug": "first"}],
+        }
+        assert json.loads(upstream.calls.last.request.content)["stream"] is True
+        interrupted = send(c, events[:-1])
+        assert interrupted[:2] == data[:2]
+        assert "detail" in interrupted[-1]

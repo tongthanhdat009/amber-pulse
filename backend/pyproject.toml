@@ -1,0 +1,23 @@
+[project]
+name = "amber-pulse"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "alembic>=1.15,<2", "sqlmodel==0.0.50", "psycopg[binary]>=3.2,<4",
+  "fastapi>=0.116,<1", "uvicorn>=0.34,<1", "pydantic-settings>=2.9,<3",
+  "httpx>=0.28,<1", "beautifulsoup4>=4.13,<5", "markdownify>=1.2,<2",
+  "google-genai==2.34.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "respx>=0.22", "ruff"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.db" = ["fixtures/*.md"]

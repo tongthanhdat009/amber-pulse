@@ -1,0 +1,61 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: orbit-echo-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: optibot
+      POSTGRES_DB: optibot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U optibot -d optibot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile.api
+    ports:
+      - "127.0.0.1:18070:8000"
+    restart: unless-stopped
+    environment:
+      <<: &runtime
+        DATABASE_URL: postgresql+psycopg://optibot:${POSTGRES_PASSWORD:?required}@db:5432/optibot
+        GEMINI_API_KEY: ${GEMINI_API_KEY:-${GOOGLE_API_KEY:-${API_KEY:-}}}
+        GEMINI_MODEL: ${GEMINI_MODEL:-gemini-4-hydrogen}
+        GEMINI_STORE_NAME: ${GEMINI_STORE_NAME:-}
+        MAX_ARTICLES: ${MAX_ARTICLES:-50}
+        APP_ENV: production
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+    depends_on: &database
+      db:
+        condition: service_healthy
+    volumes: &storage
+      - articles_data:/app/data
+
+  job:
+    profiles: ["job"]
+    build: .
+    environment: *runtime
+    depends_on: *database
+    volumes: *storage
+    command: ["main.py", "--trigger", "cron"]
+
+  cloudflared:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:2025.11.1
+    restart: unless-stopped
+    depends_on: [api]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: ["tunnel", "--no-autoupdate", "run"]
+
+volumes:
+  pg_data:
+  articles_data:

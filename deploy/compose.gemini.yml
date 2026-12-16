@@ -1,0 +1,31 @@
+services:
+  gemini-ssh:
+    build:
+      context: ./deploy
+      dockerfile: Dockerfile.ssh
+    restart: unless-stopped
+    command: ["optibot-forward@${GEMINI_SSH_HOST:?Set the verified SSH host}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "443"
+    volumes:
+      - /etc/orbit-echo/ssh:/keys:ro
+    networks:
+      default:
+        aliases: [generativelanguage.googleapis.com]
+    healthcheck:
+      test: ["CMD-SHELL", "netstat -lnt | grep -q '0.0.0.0:443 '"]
+      interval: 10s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 3s
+      retries: 3
+
+  api:
+    depends_on: &tunnel
+      gemini-ssh:
+        condition: service_healthy
+  job:
+    depends_on: *tunnel

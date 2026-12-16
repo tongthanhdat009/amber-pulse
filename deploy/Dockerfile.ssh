@@ -1,0 +1,9 @@
+FROM alpine:3.23
+RUN apk add --no-cache openssh-client-default && adduser -D -H -u 17870 tunnel
+USER tunnel
+ENTRYPOINT ["ssh", "-4NT", "-F", "/dev/null", "-o", "BatchMode=yes", \
+    "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/keys/known_hosts", \
+    "-o", "IdentitiesOnly=yes", "-i", "/keys/id_ed25519", \
+    "-o", "ConnectTimeout=10", "-o", "ExitOnForwardFailure=yes", \
+    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", \
+    "-L", "0.0.0.0:443:generativelanguage.googleapis.com:443"]
