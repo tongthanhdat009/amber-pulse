@@ -23,12 +23,9 @@ def main():
             prepare(engine, settings)
             return 0
         if not settings.api_key:
-            if args.trigger == "cron":
-                prepare(engine, settings)
-                print("Indexing pending. Configure GEMINI_API_KEY to enable uploads.")
-                return 0
             print("Configure GEMINI_API_KEY or API_KEY before syncing.")
-            return 1
+            if args.trigger == "cli":
+                return 1
         run_id, lease = reserve(engine, settings, args.trigger)
     except Busy:
         print("Another sync is running.")

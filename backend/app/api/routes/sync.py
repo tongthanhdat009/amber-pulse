@@ -6,7 +6,7 @@ from sqlmodel import Session, select
 
 from app.db.models import SyncRun, SyncRunItem
 from app.db.session import Busy
-from app.services.sync_pipeline import execute, redact, reserve
+from app.services.sync_pipeline import execute, redact, reserve, summary
 
 router = APIRouter(prefix="/sync")
 
@@ -27,7 +27,7 @@ def latest(request: Request):
         lines = ["Recent cron runs (UTC)"]
         for old in cron:
             lines.append(
-                f"#{old.id} {old.started_at.isoformat()} {old.status} | uploaded {old.uploaded_count}"
+                f"#{old.id} {old.started_at.isoformat()} {old.status} | {summary(old)}"
             )
         if run:
             lines.extend(

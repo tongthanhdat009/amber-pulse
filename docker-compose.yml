@@ -28,7 +28,7 @@ services:
       <<: &runtime
         DATABASE_URL: postgresql+psycopg://optibot:${POSTGRES_PASSWORD:?required}@db:5432/optibot
         GEMINI_API_KEY: ${GEMINI_API_KEY:-${GOOGLE_API_KEY:-${API_KEY:-}}}
-        GEMINI_MODEL: ${GEMINI_MODEL:-gemini-4-hydrogen}
+        GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
         GEMINI_STORE_NAME: ${GEMINI_STORE_NAME:-}
         MAX_ARTICLES: ${MAX_ARTICLES:-50}
         APP_ENV: production

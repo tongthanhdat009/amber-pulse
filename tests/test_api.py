@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from app.api.main import create_app
 from app.db.models import Article, SyncRun, now
 from app.db.session import SYNC_LOCK_ID, lock
@@ -10,6 +11,50 @@ from pydantic import SecretStr
 from sqlmodel import Session
 
 
+@pytest.mark.parametrize("latest", ["cli", "manual"])
+def test_log_includes_each_cron_delta_after_a_newer_run(settings, latest):
+    with TestClient(create_app(settings)) as c:
+        with Session(c.app.state.engine) as session:
+            session.add(
+                SyncRun(
+                    trigger_type="cron",
+                    status="success",
+                    finished_at=now(),
+                    articles_fetched=12,
+                    added_count=2,
+                    updated_count=3,
+                    skipped_count=7,
+                    uploaded_count=4,
+                )
+            )
+            session.add(
+                SyncRun(
+                    trigger_type="cron",
+                    status="failed",
+                    finished_at=now(),
+                    articles_fetched=9,
+                    skipped_count=8,
+                )
+            )
+            session.add(
+                SyncRun(
+                    trigger_type=latest,
+                    status="success",
+                    finished_at=now(),
+                    log_output="Latest run details",
+                )
+            )
+            session.commit()
+        log = c.get("/api/sync/runs/latest/log").text
+        assert "Latest run details" in log
+        recent = [line for line in log.splitlines() if line.startswith("#")]
+        assert len(recent) == 2
+        assert "failed" in recent[0]
+        assert "Added: 0 | Updated: 0 | Skipped: 8 | Uploaded: 0" in recent[0]
+        assert "success" in recent[1]
+        assert "Added: 2 | Updated: 3 | Skipped: 7 | Uploaded: 4" in recent[1]
+
+
 def test_logs_and_permissions(settings):
     with TestClient(create_app(settings)) as c:
         with Session(c.app.state.engine) as session:
@@ -18,7 +63,7 @@ def test_logs_and_permissions(settings):
                     trigger_type="cron",
                     status="success",
                     finished_at=now(),
-                    log_output="ok key=secret Bearer secret postgresql+psycopg://secret AIzasecret AQ.secret",
+                    log_output="ok key=secret Bearer secret postgresql+psycopg://secret AIzasecret AQ.secret fileSearchStores/secret",
                 )
             )
             session.add(SyncRun(trigger_type="manual", status="running"))
@@ -30,6 +75,7 @@ def test_logs_and_permissions(settings):
             and "secret" not in response.text
         )
         assert response.headers["cache-control"] == "no-store"
+        assert "secret" not in c.get("/api/sync/runs").text
         assert "secret" not in c.get("/api/sync/runs/1").text
         assert c.post("/api/sync/trigger").status_code == 503
         settings.admin_api_key = SecretStr("test")
@@ -55,7 +101,7 @@ def test_chat_limit_and_trigger(settings, monkeypatch):
     monkeypatch.setattr("app.services.sync_pipeline.get_client", lambda s: Session())
     monkeypatch.setattr(
         "app.services.sync_pipeline.scrape",
-        lambda n: (_ for _ in ()).throw(ValueError()),
+        lambda n, **kw: (_ for _ in ()).throw(ValueError()),
     )
     with TestClient(create_app(settings)) as c:
         assert not c.get("/api/health").json()["chat_ready"]

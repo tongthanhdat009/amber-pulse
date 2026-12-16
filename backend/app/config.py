@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     gemini_store_name: str | None = Field(
         None, pattern=r"^fileSearchStores/[a-zA-Z0-9_-]+$"
     )
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-3.1-flash-lite"
     app_env: str = "development"
     database_url: str | None = Field(default=None, repr=False)
     data_dir: Path = ROOT / "data"
