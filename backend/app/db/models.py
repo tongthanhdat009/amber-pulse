@@ -46,6 +46,15 @@ class ArticleChunk(SQLModel, table=True):
     article_id: int = Field(foreign_key="articles.id", ondelete="CASCADE", index=True)
 
 
+class PendingChunkUpload(SQLModel, table=True):
+    __tablename__ = "pending_chunk_uploads"
+    store_name: str = Field(primary_key=True)
+    external_id: int = Field(sa_column=sa.Column(sa.BigInteger, primary_key=True))
+    content_hash: str = Field(max_length=64, primary_key=True)
+    window: str = Field(primary_key=True)
+    part: int = Field(primary_key=True)
+
+
 class PendingDocumentDelete(SQLModel, table=True):
     __tablename__ = "pending_document_deletes"
     name: str = Field(primary_key=True)

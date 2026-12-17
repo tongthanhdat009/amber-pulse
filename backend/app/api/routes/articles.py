@@ -1,7 +1,7 @@
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from app.db.models import Article, ArticleChunk
 
@@ -14,16 +14,22 @@ def articles(
     q: str = Query("", max_length=180),
     status: Literal["pending", "synced", "failed"] | None = None,
 ):
+    published = (
+        select(func.count(ArticleChunk.name))
+        .where(ArticleChunk.article_id == Article.id)
+        .scalar_subquery()
+    )
     query = select(
         Article.id,
         Article.slug,
         Article.title,
         Article.section_name,
         Article.chunk_count,
-        select(ArticleChunk.name)
-        .where(ArticleChunk.article_id == Article.id)
-        .exists()
-        .label("chunks_verified"),
+        (
+            (Article.sync_status == "synced")
+            & (Article.chunk_count > 0)
+            & (published == Article.chunk_count)
+        ).label("chunks_verified"),
         Article.sync_status,
         Article.updated_at,
     ).order_by(Article.title)

@@ -14,6 +14,7 @@ from app.config import Settings
 from app.db.models import (
     Article,
     ArticleChunk,
+    PendingChunkUpload,
     PendingDocumentDelete,
     PendingMarkdownDelete,
     SyncRun,
@@ -71,30 +72,40 @@ def reserve(
                 stale.status = "failed"
                 stale.finished_at = now()
                 stale.error_message = "Previous worker interrupted"
-                stale.log_output = summary(stale)
+                stale.log_output = (stale.log_output or "") + summary(stale)
             run = SyncRun(trigger_type=trigger)
             session.add(run)
             session.commit()
             return run.id, stack.pop_all()
 
 
+def queue_markdown_delete(session: Session, row: Article):
+    if not re.fullmatch(rf"{row.external_id}-[a-z0-9-]+", row.slug):
+        return
+    if not session.get(PendingMarkdownDelete, row.slug):
+        session.add(PendingMarkdownDelete(slug=row.slug, content_hash=row.content_hash))
+
+
 def update_article(session: Session, row: Article, doc: Document):
-    if row.slug != doc.slug and re.fullmatch(
-        rf"{doc.external_id}-[a-z0-9-]+", row.slug
-    ):
-        session.merge(
-            PendingMarkdownDelete(slug=row.slug, content_hash=row.content_hash)
-        )
+    if row.slug != doc.slug:
+        queue_markdown_delete(session, row)
     row.sqlmodel_update(doc.model_dump())
 
 
-def cleanup_markdown(session: Session, directory: Path) -> int:
+def cleanup_markdown(
+    session: Session, directory: Path, prepared: set[str] | None = None
+) -> int:
     failures = 0
     for item in session.exec(select(PendingMarkdownDelete)).all():
+        if prepared and item.slug in prepared:
+            continue
         path = directory / f"{item.slug}.md"
-        if path.parent != directory or session.scalar(
-            select(Article.id).where(Article.slug == item.slug)
-        ):
+        published_hash = session.scalar(
+            select(Article.content_hash).where(Article.slug == item.slug)
+        )
+        if published_hash is not None and published_hash != item.content_hash:
+            continue
+        if path.parent != directory or published_hash is not None:
             session.delete(item)
             continue
         try:
@@ -146,6 +157,26 @@ def publish_parts(session: Session, row: Article, names: list[str], remote: list
             session.merge(PendingDocumentDelete(name=item.name))
 
 
+def confirm_uploads(
+    session: Session,
+    run: SyncRun,
+    confirmed: list[PendingChunkUpload],
+    uploaded: int,
+    detail: str,
+) -> str:
+    for receipt in confirmed:
+        session.delete(receipt)
+    if uploaded:
+        run.uploaded_count += 1
+    run.chunks_embedded += len(confirmed)
+    recovered = len(confirmed) - uploaded
+    if recovered:
+        unit = "chunk" if recovered == 1 else "chunks"
+        detail += f" (recovered {recovered} indexed {unit})"
+        run.log_output = (run.log_output or "") + detail + "\n"
+    return detail
+
+
 def sync_article(
     session: Session,
     run: SyncRun,
@@ -153,6 +184,7 @@ def sync_article(
     directory: Path,
     store: Store,
     remote: list,
+    confirmed: list[PendingChunkUpload],
 ) -> int:
     row = session.exec(
         select(Article).where(Article.external_id == doc.external_id)
@@ -160,6 +192,10 @@ def sync_article(
     chunks = store.chunks(doc.markdown_content)
     window = store.window_id if len(chunks) > 1 else None
     active, pending = matching_parts(doc, remote, window)
+    recovered_current = any(
+        receipt.content_hash == doc.content_hash and receipt.window == (window or "")
+        for receipt in confirmed
+    )
     uploaded = 0
     names = []
     try:
@@ -176,13 +212,25 @@ def sync_article(
                 suffix = f".part-{index:04d}" if window else ""
                 path = Path(staging) / f"{doc.slug}{suffix}.md"
                 path.write_bytes(chunk.encode())
+                receipt = session.merge(
+                    PendingChunkUpload(
+                        store_name=store.name,
+                        external_id=doc.external_id,
+                        content_hash=doc.content_hash,
+                        window=window or "",
+                        part=index,
+                    )
+                )
+                session.commit()
                 names.append(store.upload(doc, path))
+                confirmed.append(receipt)
                 uploaded += 1
         name = names[0]
         if not row or not row.remote_file_id:
             action = "added"
         elif (
             uploaded
+            or recovered_current
             or row.remote_file_id != name
             or row.content_hash != doc.content_hash
             or row.sync_status != "synced"
@@ -190,7 +238,6 @@ def sync_article(
             action = "updated"
         else:
             action = "skipped"
-        doc.write(directory)
         if row is None:
             row = Article(**doc.model_dump())
             session.add(row)
@@ -205,9 +252,7 @@ def sync_article(
             row.updated_at = now()
         session.flush()
         publish_parts(session, row, names, remote)
-        if uploaded:
-            run.uploaded_count += 1
-            run.chunks_embedded += uploaded
+        detail = confirm_uploads(session, run, confirmed, uploaded, doc.slug)
         if action == "skipped":
             run.skipped_count += 1
         elif action == "added":
@@ -221,15 +266,21 @@ def sync_article(
                 action=action,
                 content_hash=doc.content_hash,
                 chunks_count=row.chunk_count,
-                detail=doc.slug,
+                detail=detail,
             )
         )
+        session.flush()
+        doc.write(directory)
         session.commit()
     except SYNC_ERRORS as exc:
         session.rollback()
-        if uploaded:
-            run.uploaded_count += 1
-            run.chunks_embedded += uploaded
+        detail = confirm_uploads(
+            session,
+            run,
+            confirmed,
+            uploaded,
+            redact(f"{doc.slug} ({type(exc).__name__})"),
+        )
         existing = session.exec(
             select(Article).where(Article.external_id == doc.external_id)
         ).one_or_none()
@@ -258,8 +309,8 @@ def sync_article(
                 article_id=existing.id,
                 action="failed",
                 content_hash=doc.content_hash,
-                chunks_count=uploaded,
-                detail=redact(f"{doc.slug} ({type(exc).__name__})"),
+                chunks_count=len(confirmed),
+                detail=detail,
             )
         )
         session.commit()
@@ -317,13 +368,42 @@ def apply_delta(
     inventory = store.inventory(set(known_names).union(queued, parts))
     errors = 0
     deferred = set()
+    # Gemini may finish a previous revision even after Zendesk changes or removes it.
+    outstanding = {
+        (r.external_id, r.content_hash, r.window or None, str(r.part)): r
+        for r in session.exec(
+            select(PendingChunkUpload).where(
+                PendingChunkUpload.store_name == store.name
+            )
+        )
+    }
+    recovered: dict[int, list[PendingChunkUpload]] = {}
+    for external_id, remote in inventory.items():
+        for item in remote:
+            if item.state == "STATE_PENDING":
+                deferred.add(item.name)
+            if item.state != "STATE_ACTIVE" or not outstanding:
+                continue
+            fields = metadata(item)
+            window = fields.get("window")
+            part = fields.get("part", "1" if window is None else None)
+            key = (external_id, fields.get("content_hash"), window, part)
+            receipt = outstanding.pop(key, None)
+            if receipt:
+                recovered.setdefault(external_id, []).append(receipt)
     for doc in docs:
         remote = inventory.pop(doc.external_id, [])
-        failed = sync_article(session, run, doc, settings.articles, store, remote)
-        errors += failed
-        deferred.update(
-            item.name for item in remote if failed or item.state == "STATE_PENDING"
+        confirmed = recovered.pop(doc.external_id, [])
+        failed = sync_article(
+            session, run, doc, settings.articles, store, remote, confirmed
         )
+        errors += failed
+        if failed:
+            deferred.update(item.name for item in remote)
+    for external_id, confirmed in recovered.items():
+        confirm_uploads(session, run, confirmed, 0, f"Article {external_id}")
+    if recovered:
+        session.commit()
     failures, deleted = cleanup_documents(session, store, deferred)
     errors += failures
     errors += cleanup_markdown(session, settings.articles)
@@ -335,10 +415,12 @@ def apply_delta(
                     session.merge(PendingDocumentDelete(name=item.name))
         for outdated in session.exec(select(Article).where(Article.external_id > 0)):
             if outdated.external_id not in live:
+                queue_markdown_delete(session, outdated)
                 session.delete(outdated)
         session.commit()
         failures, _ = cleanup_documents(session, store, deferred)
         errors += failures
+        errors += cleanup_markdown(session, settings.articles)
     return errors
 
 
@@ -395,6 +477,8 @@ def execute(engine: Engine, settings: Settings, run_id: int, lease: ExitStack) -
             run.error_message = redact(f"{stage} failed ({type(exc).__name__})")
         run.status = "failed" if run.error_message else "success"
         run.finished_at = now()
+        if run.log_output:
+            details.append(run.log_output.rstrip())
         details.extend([summary(run), f"Files embedded: {run.uploaded_count}"])
         if run.error_message:
             details.append(run.error_message)
@@ -417,7 +501,11 @@ def prepare(engine: Engine, settings: Settings):
                 session.add(Article(**doc.model_dump(), created_at=started_at))
             elif not row.remote_file_id:
                 update_article(session, row, doc)
+            elif row.content_hash != doc.content_hash:
+                session.merge(
+                    PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
+                )
         session.commit()
-        if cleanup_markdown(session, settings.articles):
+        if cleanup_markdown(session, settings.articles, {doc.slug for doc in docs}):
             raise OSError("Could not remove superseded Markdown files")
         print(f"Prepared {len(docs)} Markdown articles")
