@@ -222,6 +222,13 @@ def fallback_reply(client, respx_mock, *metadata, finish="STOP"):
     [
         (DOCUMENT, None, True),
         (DOCUMENT, DOCUMENT, True),
+        (DOCUMENT + "/?foo=1", DOCUMENT, True),
+        (DOCUMENT + "/chunks/1", DOCUMENT, True),
+        (STORE + "/documents/part-three/", DOCUMENT, False),
+        (STORE + "/documents/part-three/?foo=1", DOCUMENT, False),
+        (STORE + "/documents/part-three/chunks/1", DOCUMENT, False),
+        (STORE + "/documents/part%2Dthree#chunk", DOCUMENT, False),
+        ("https://example.org/" + DOCUMENT, DOCUMENT, False),
         (STORE + "/documents/part-three", None, False),
         (STORE + "/documents/part-three", DOCUMENT, False),
         (

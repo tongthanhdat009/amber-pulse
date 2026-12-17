@@ -3,6 +3,8 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from unicodedata import category
+from urllib.parse import unquote, urlsplit
 
 from google.genai._interactions import APIStatusError, APITimeoutError
 from google.genai.types import GroundingChunk, GroundingMetadata
@@ -17,15 +19,15 @@ from app.db.session import database
 from app.services.cleaner import valid_url
 from app.services.gemini_store import get_client
 
-BULLET_SYMBOLS = "•◦▪▫‣⁃●○◉■□◆◇∙‧·–—►‒▸▶➤✓✔"
+BULLET_SYMBOLS = "•◦▪▫‣⁃●○◉■□◆◇∙‧·–—►‒▸▶➤✓✔🔹🔸🔷🔶✅☑️🔴🟢🔵🟡"
 MARKDOWN_MARKER = r"(?:[-+*]|\d{1,9}[.)])"
 CITATION = re.compile(
     rf"(?im)^(?:[^\S\n]|[>_~{BULLET_SYMBOLS}]|{MARKDOWN_MARKER})*"
     r"Article[*_~]*[^\S\n]+[*_~]*URL[*_~]*[^\S\n]*:.*$"
 )
 PLAIN_LIST_ITEM = re.compile(rf"^\s*(?:[{BULLET_SYMBOLS}]|{MARKDOWN_MARKER}\s)")
-DOCUMENT_URI = re.compile(
-    r"(?:^|/)(fileSearchStores/[^/?#]+/documents/[^/?#]+)(?:[?#].*)?$"
+DOCUMENT_PATH = re.compile(
+    r"(?:v1(?:alpha|beta)?/)?(fileSearchStores/[^/]+/documents/[^/]+)(?:/chunks/[^/]+)?"
 )
 ARTICLE_LINK = re.compile(r"""(?i)(?:https?://|www\.)[^\s)<>"'\]*]+""")
 LINK_DEFINITION = re.compile(r"(?m)^[ \t>]*\[[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?.*$")
@@ -139,12 +141,19 @@ class Sources:
             context = chunk.retrieved_context
             if context:
                 document = context.document_name
-                uri = DOCUMENT_URI.search(context.uri or "")
-                if uri:
-                    if document and document != uri[1]:
+                uri = urlsplit(context.uri or "")
+                path = unquote(uri.path).strip("/")
+                if "fileSearchStores/" in path and "/documents/" in path:
+                    resource = DOCUMENT_PATH.fullmatch(path)
+                    if (
+                        not resource
+                        or uri.netloc not in ("", "generativelanguage.googleapis.com")
+                        or uri.scheme not in ("", "https")
+                        or (document and document != resource[1])
+                    ):
                         self.references.clear()
                         return
-                    document = uri[1]
+                    document = resource[1]
                 fields = {
                     item.key: item.string_value
                     for item in context.custom_metadata or []
@@ -346,7 +355,7 @@ def inline_text(token: Token) -> str:
             parts.append(child.content)
         elif child.type == "code_inline":
             parts.append("inline code")
-    return "".join(parts)
+    return "".join(char for part in parts for char in part if category(char) != "Cf")
 
 
 def exceeds_bullet_limit(content: str) -> bool:
