@@ -54,7 +54,11 @@ function Document({ slug, back }: { slug: string; back: () => void }) {
         {raw ? (
           <pre>{data.markdown_content}</pre>
         ) : (
-          <MarkdownRenderer images text={data.markdown_content} />
+          <MarkdownRenderer
+            images
+            text={data.markdown_content}
+            articleUrl={url}
+          />
         )}
       </div>
     </div>

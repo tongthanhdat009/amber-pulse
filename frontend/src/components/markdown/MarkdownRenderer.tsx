@@ -58,10 +58,12 @@ function CodeBlock({ children }: { children: ReactNode }) {
 
 export default function MarkdownRenderer({
   text,
+  articleUrl,
   images = false,
   links = true,
 }: {
   text: string;
+  articleUrl?: string;
   images?: boolean;
   links?: boolean;
 }) {
@@ -74,7 +76,7 @@ export default function MarkdownRenderer({
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
           a: ({ href, children }) => {
-            const url = links && sourceURL(href);
+            const url = links && sourceURL(href, articleUrl);
             return url ? (
               <a href={url} target="_blank" rel="noopener noreferrer">
                 {children}
@@ -84,7 +86,7 @@ export default function MarkdownRenderer({
             );
           },
           img: ({ src, alt }) => {
-            const url = typeof src === "string" && sourceURL(src);
+            const url = typeof src === "string" && sourceURL(src, articleUrl);
             return images && url ? (
               <img
                 src={url}

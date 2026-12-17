@@ -130,12 +130,13 @@ export const useArticle = (slug: string) =>
     queryFn: () => request("articles/" + encodeURIComponent(slug), detail),
     enabled: !!slug,
   });
-export function sourceURL(href?: string) {
+export function sourceURL(href?: string, articleUrl?: string) {
   try {
     if (!href || /[\\\s]/.test(href) || href.startsWith("//")) return;
-    const url = new URL(
-      href.startsWith("/") ? "https://support.optisigns.com" + href : href,
-    );
+    const base = href.startsWith("/")
+      ? "https://support.optisigns.com"
+      : articleUrl;
+    const url = new URL(href, base);
     if (
       url.protocol === "https:" &&
       !url.username &&
