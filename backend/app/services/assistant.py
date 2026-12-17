@@ -320,7 +320,7 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
 
 
 def exceeds_bullet_limit(content: str) -> bool:
-    markdown = re.sub(r"(?m)^([ \t>]*)•(?=[ \t])", r"\1-", content)
+    markdown = re.sub(r"(?m)^([ \t>]*)•[^\S\r\n]*", r"\1- ", content)
     tokens = MarkdownIt("commonmark", {"html": False}).parse(markdown)
     return sum(token.type == "list_item_open" for token in tokens) > 5
 

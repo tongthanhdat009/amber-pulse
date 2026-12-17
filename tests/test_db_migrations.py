@@ -6,7 +6,7 @@ from app.db.models import Article, ArticleChunk, AssistantConfig, SyncRun, SyncR
 from app.db.seed import initialize
 from app.db.session import database, migrate
 from app.services.sync_pipeline import publish_parts
-from sqlalchemy import text
+from sqlalchemy import event, inspect, text
 from sqlmodel import Session, select
 
 
@@ -46,7 +46,8 @@ def test_in_memory(settings):
         assert session.exec(select(AssistantConfig)).one().max_overlap_tokens == 60
 
 
-def test_upgrade_only_numbers_documents_in_confirmed_order(settings):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_upgrade_only_numbers_documents_in_confirmed_order(settings, interrupt):
     engine = database(settings)
     cfg = Config(str(ROOT / "backend/alembic.ini"))
     with engine.begin() as connection:
@@ -71,7 +72,28 @@ def test_upgrade_only_numbers_documents_in_confirmed_order(settings):
             [{"id": article.id, "name": name} for name in ("a", "z", "b")],
         )
         db.commit()
+    if interrupt:
+
+        def stop_before_index(conn, cursor, statement, parameters, context, many):
+            if "CREATE UNIQUE INDEX uq_article_chunk_part" in statement:
+                raise RuntimeError("interrupted migration")
+
+        event.listen(engine, "before_cursor_execute", stop_before_index)
+        try:
+            with pytest.raises(RuntimeError, match="interrupted migration"):
+                migrate(engine)
+        finally:
+            event.remove(engine, "before_cursor_execute", stop_before_index)
+        with engine.connect() as connection:
+            assert (
+                connection.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0004"
+            )
     migrate(engine)
+    indexes = inspect(engine).get_indexes("article_chunks")
+    assert any(
+        idx["name"] == "uq_article_chunk_part" and idx["unique"] for idx in indexes
+    )
     with Session(engine) as db:
         article = db.exec(select(Article)).one()
 

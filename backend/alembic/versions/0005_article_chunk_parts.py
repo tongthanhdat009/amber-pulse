@@ -10,7 +10,13 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("article_chunks", sa.Column("part", sa.Integer(), nullable=True))
+    # SQLite can persist ADD COLUMN even if the subsequent backfill rolls back.
+    bind = op.get_bind()
+    if bind.dialect.name != "sqlite" or not any(
+        column["name"] == "part"
+        for column in sa.inspect(bind).get_columns("article_chunks")
+    ):
+        op.add_column("article_chunks", sa.Column("part", sa.Integer(), nullable=True))
     # Only the first document is identifiable without Gemini's inventory.
     op.execute(
         """

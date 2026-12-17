@@ -77,8 +77,11 @@ def chat(client, respx_mock, text, stream=False):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_sixth_item_replaces_list_with_verified_document(client, respx_mock, stream):
-    text = FIVE_ITEMS + "\n- Publish\nArticle URL: https://example.org/invented"
+@pytest.mark.parametrize("marker", ["- ", "•", "•\u00a0", "•\u202f"])
+def test_sixth_item_replaces_list_with_verified_document(
+    client, respx_mock, stream, marker
+):
+    text = FIVE_ITEMS + f"\n{marker}Publish\nArticle URL: https://example.org/invented"
     result = chat(client, respx_mock, text, stream)
     assert result["citations"] == [{"url": URL, "title": "Guide", "slug": "123-guide"}]
     body, link = result["content_markdown"].split("\n\nArticle URL: ")

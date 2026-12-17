@@ -36,3 +36,7 @@ Files embedded: 0
 ```
 
 Run #7 split 29 articles into 107 chunks and reused 26 single-document articles. All 133 published chunk IDs matched active Gemini documents. The 55 Markdown files matched the SHA-256 hashes in PostgreSQL. The YouTube guide spans four chunks.
+
+## Chunk positions after schema upgrade 0005
+
+[Run #10](https://optibot.jadt.io.vn/api/sync/runs/10) restored chunk positions from Gemini metadata. [Run #11](https://optibot.jadt.io.vn/api/sync/runs/11) repeated the sync after the API restart. Both CLI runs skipped all 55 unchanged articles and uploaded zero files. A separate check matched all 133 document IDs to their article and one-based position in PostgreSQL. No uploads or deletions were pending.
