@@ -1,5 +1,7 @@
 # Fullstack architecture and Markdown UI design (OptiBot Mini-Clone)
 
+Sections 1 through 6 describe the implementation. Section 7 describes the current workspace and preserves the initial wireframes. Sections 8 and 9 record the original take-home plan. See the [VPS deployment guide](docs/architecture.md) for operational checks.
+
 > [!IMPORTANT]
 > **Hard constraints from the take-home PDF (~8 focused hours, 70/75 pass bar)**
 > 1. Core Python deliverables carry all 75 points (Scrape 25, API Vector Store upload 20, Daily Docker job and logs 15, Code clarity and README 10, Bonus tests 5). The React UI and extra REST endpoints are extra credit and must never delay Phase 1.
@@ -14,10 +16,10 @@
 ```mermaid
 flowchart LR
     ZD["Zendesk Help Center API (support.optisigns.com)"] --> SCR["Scraper and HTML to MD cleaner"]
-    SCR --> DISK["Local Markdown files (data/articles/*.md)"]
-    DISK --> DELTA["SHA-256 delta detector"]
-    DELTA --> DB[("PostgreSQL 16 (pg_data) or SQLite fallback")]
-    DELTA -->|"Added or updated only"| GFS["Gemini File Search Store (google-genai)"]
+    SCR --> DELTA["SHA-256 delta detector"]
+    DELTA --> DISK["Local Markdown files (data/articles/*.md)"]
+    DELTA <--> DB[("PostgreSQL 16 (pg_data) or SQLite fallback")]
+    DELTA -->|"Missing chunks"| GFS["Gemini File Search Store (google-genai)"]
     CRON["vps70 host crontab (flock + docker compose run --rm -T job)"] --> SCR
     API["FastAPI backend + built React SPA"] <--> DB
     API <-->|"interactions.create + file_search"| GFS
@@ -44,7 +46,7 @@ flowchart LR
 | Migrations | `Alembic` | Versioned schema migrations (`alembic upgrade head`) with `import sqlmodel` in `script.py.mako` and `render_as_batch=True` on SQLite. |
 | Seeding | `python -m app.db.seed --mode base\|demo` | Dialect-agnostic idempotent upsert. `base` seeds required assistant config only; `demo` is blocked when `APP_ENV=production`. |
 | Scraping and cleaning | `httpx` + `beautifulsoup4` + `markdownify` | Paginates Zendesk Help Center API, strips noisy DOM tags before conversion, writes clean `<slug>.md` files to disk, preserves relative links, code blocks, and headings. |
-| AI and vector store | `google-genai>=2.0.0` (Google Gemini) | Uses persistent `file_search_stores` (`models/gemini-embedding-001`), `upload_to_file_search_store` with `chunking_config`, `documents.delete(..., config={"force": True})`, and `interactions.create` (`file_search` tool). |
+| AI and vector store | `google-genai==2.34.0` | The worker uploads each Markdown chunk to Gemini File Search. Chat uses `interactions.create` with File Search and can retry through Generate Content. |
 | Automated tests (+5 pts) | `pytest` + `respx` + `FastAPI TestClient` | Verifies HTML-to-MD cleaning, exact verbatim System Prompt match, Alembic + seed on SQLite, delta sync idempotency, mocked Gemini API upload/swap/delete, and API auth/rate-limit rules. |
 
 ### 2.2 Database
@@ -69,7 +71,7 @@ flowchart LR
 
 ### 3.1 Verbatim system prompt (Task 2)
 
-Store and assert this exact 5-line string in `assistant_configs.system_prompt` and pass it in `system_instruction` on every Gemini call (never concatenate into user messages):
+The backend seeds `assistant_configs.system_prompt` from `PROMPT` and passes it as `system_instruction` on both chat paths. The public assistant configuration exposes only the fields listed in section 6.2.
 
 ```text
 You are OptiBot, the customer-support bot for OptiSigns.com.
@@ -101,15 +103,9 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
    1. `GEMINI_STORE_NAME` env var if set.
    2. `assistant_configs.file_search_store_name` in DB.
    3. Create a dedicated File Search store with display name `optibot-kb-store` and persist its resource name in the database. A display name can match stores used by other projects.
-3. **Chunking strategy and honest chunk logging:** Pass `chunking_config={"white_space_config": {"max_tokens_per_chunk": 400, "max_overlap_tokens": 60}}` to `upload_to_file_search_store` (in Gemini's schema, `white_space_config` counts whitespace-delimited words with a 512-word hard cap). Because Gemini's `UploadToFileSearchStoreResponse` returns only `parent`, `documentName`, `mimeType`, and `sizeBytes` (no chunk count field exists in `Document` or `OperationMetadata`), compute a deterministic local chunk count matching the exact window (`words = len(md.split())`; `0` if `0`, `1` if `words <= 400`, else `ceil((words - 60) / 340)`). Log `Files embedded: N`, `Estimated chunks embedded: M`, and authoritative `sizeBytes` / `activeDocumentsCount`, and explain the formula and 512-word unit transparently in `README.md`.
-4. **Upload compatibility and `custom_metadata`:** Upload the ASCII-named `<slug>.md` file path without forcing `mime_type="text/markdown"` (verify `.md` acceptance in a 1-file live smoke test; if rejected, pass `config={"mime_type": "text/plain", ...}` directly to `upload_to_file_search_store`, or use `files.upload(file=..., config={"mime_type": "text/plain"})` + `file_search_stores.import_file` forwarding `chunking_config` and `custom_metadata`). Attach `custom_metadata`:
-   - `{"key": "source_url", "string_value": html_url}`
-   - `{"key": "slug", "string_value": slug}`
-   - `{"key": "title", "string_value": title}`
-   - `{"key": "external_id", "string_value": str(external_id)}`
-   - `{"key": "content_hash", "string_value": content_hash}`
-   - `{"key": "optibot_store", "string_value": store.name}`
-5. **Dual-channel citations (fixes Chunk 2+ URL omission):** Query via `client.interactions.create(model=..., store=False, system_instruction=VERBATIM_PROMPT, input=step_history, generation_config={"thinking_level": "low"}, tools=[{"type": "file_search", "file_search_store_names": [store_name]}])` inside a sync FastAPI `def` route (or `asyncio.to_thread`) so Uvicorn's event loop stays non-blocking and chat latency stays well under Cloudflare's 100s timeout. Format stateless multi-turn `step_history` using the May 2026 `Step` schema (`{"type": "user_input", "content": [{"type": "text", "text": ...}]}` and `{"type": "model_output", "content": [{"type": "text", "text": ...}]}`). Parse replies from `interaction.steps` (`step.type == "model_output"` -> `content.type == "text"`). Because Chunk 2+ of long articles no longer contains line 3's `Article URL:`, extract ground-truth URLs from `FileCitation.custom_metadata` on response annotations (falling back to local `articles` DB lookup by `file_name`), merge and deduplicate against any `Article URL:` lines in the model text, validate every URL against `https://support.optisigns.com` / `optisigns.com`, cap at 3 unique URLs, and append missing verified `Article URL:` lines to the final Markdown reply.
+3. The worker calls `split_markdown` before uploading. It slices the original Markdown into windows of up to 400 whitespace-delimited words with 60 words of overlap by default. The next window starts 340 words later. Each slice preserves whitespace and line breaks. [Chunking and upload code](backend/app/services/gemini_store.py)
+4. Each chunk becomes one File Search document. Single chunks use `<slug>.md`. Multi-part files use `<slug>.part-0001.md` and subsequent part numbers. Each upload carries `source_url`, `slug`, `title`, `external_id`, the full article's `content_hash` and `optibot_store`. Multi-part uploads also carry `part` and `window` (default `400:60`). The SDK's `white_space_config` uses a 512-word limit and zero overlap per upload. Gemini keeps its internal vector count private.
+5. Chat uses `interactions.create` with `store=False` and the configured File Search store. A completed search without annotations triggers a Generate Content request for grounding metadata. The backend matches each reference against synced articles and their published documents in the configured store. It strips model-supplied links and appends up to three unique, validated `Article URL:` lines. Missing or mismatched evidence yields a request to rephrase and an empty citation list. [Answer validation](backend/app/services/assistant.py)
 6. **Task 2 verification.** Run `python -m app.services.assistant "How do I add a YouTube video?"` against the API-populated store. The [OptiBot answer](docs/optibot-youtube.jpg) uses File Search directly. The [Google AI Studio test](docs/ai-studio-youtube.jpg) uses the same system prompt with a manually supplied function response containing the indexed article’s relevant Markdown and URL.
 
 ### 3.4 Idempotent delta sync and crash recovery (Task 3)
@@ -119,14 +115,10 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
    - Sync runs: non-blocking `pg_try_advisory_lock(SYNC_LOCK_ID)` on PostgreSQL, or `{DATA_DIR}/sync.lock` on POSIX SQLite (skip file lock for `:memory:`; guard `fcntl` behind `sys.platform != "win32"` with a `threading.Lock` fallback on Windows local dev and `pytest`).
    - In `POST /api/sync/trigger`, acquire `SYNC_LOCK_ID` on a dedicated `engine.connect()` connection before returning `202 Accepted`, transfer that open connection to the background sync worker, and run `pg_advisory_unlock` + `conn.close()` inside `finally:` (and on any pre-enqueue error). An overlapping manual trigger returns `409 Conflict`; an overlapping cron run logs and exits cleanly.
 2. **Pre-sync remote reconciliation.** List the store’s documents and group managed records by `external_id`. Verify the store marker, source URL and SHA-256 digest on new uploads. For legacy documents, require an exact document name recorded in the database. Adopt an active matching version after interruption and delete superseded versions after committing its replacement.
-3. **Strict skip rule:** Mark an article `SKIPPED` only when `db_article.content_hash == new_hash and db_article.sync_status == "synced" and db_article.remote_file_id`. Previously failed uploads automatically retry on the next run.
-4. **Atomic upload-then-delete swap (`UPDATED`):**
-   1. Upload the new `.md` file and poll `client.operations.get(op)` with a `120s` timeout. Check `if op.error: raise ...`, read `new_doc_name = op.response.document_name`, and normalize to `f"{store_name}/documents/{new_doc_name}"` if `"/documents/" not in new_doc_name` (verified in the Pre-flight smoke test).
-   2. Persist `content_hash`, `markdown_content`, `remote_file_id=new_doc_name`, `chunk_count`, and `sync_status="synced"` in DB and **commit per article** inside an isolated `try/except` (never update `content_hash` when upload fails).
-   3. Record superseded document names in `pending_document_deletes` in the same transaction as the updated article. After commit, delete queued documents for the active store. Cancel deletion if an article references the document again. A successful response or HTTP 404 clears the entry. Other failures keep the entry for the next sync.
-5. **Unpublished article cleanup:** Only when the Zendesk fetch completes cleanly with zero pagination errors and `MAX_ARTICLES == 0` (full corpus), delete remote docs whose `external_id` disappeared from Zendesk using `config={"force": True}`.
-6. **Exact log output and secret redaction:** Redact `AIza...`, `key=...`, `postgresql://...`, and bearer tokens before persisting `sync_runs.log_output`, `sync_runs.error_message`, or `sync_run_items.detail` (never store raw stack traces in public fields). Emit to both stdout and DB:
-   `Articles fetched: 35 | Added: 2 | Updated: 3 | Skipped: 30 | Uploaded: 5 | Estimated chunks embedded: 31`
+3. Before uploading each missing part, the worker commits a `pending_chunk_uploads` row keyed by store, Zendesk ID, content hash, window and part. It polls the operation and checks the document name and `STATE_ACTIVE`. A retry reuses matching active parts and defers parts still indexing.
+4. Once all parts are active, the worker commits the article, its `article_chunks` rows and any superseded document names queued for deletion. `remote_file_id` points to the first part. A failed replacement keeps the previous version available if its documents are still active. Cleanup skips referenced documents and retries failed deletes on later runs.
+5. A full scan (`MAX_ARTICLES=0`) removes unpublished articles only after processing at least 30 documents without errors.
+6. The worker redacts sensitive values before storing and printing the log. `Uploaded` and `Files embedded` count source articles with at least one new upload confirmed in the run. `Chunks embedded` counts confirmed parts, including recovered uploads. The worker clears confirmed pending rows as it records those counts, even if another part fails. Reusing an already counted part adds zero. Older runs retain the label `Estimated chunks embedded`. [Sync and recovery code](backend/app/services/sync_pipeline.py)
 
 ---
 
@@ -138,6 +130,18 @@ Cutting `chat_sessions` and `chat_messages` removes 2 tables, eliminates cross-v
 
 ```mermaid
 erDiagram
+    articles ||--o{ article_chunks : "publishes"
+    article_chunks {
+        varchar name PK "Active Gemini document name"
+        int article_id FK "ON DELETE CASCADE"
+    }
+    pending_chunk_uploads {
+        varchar store_name PK
+        bigint external_id PK
+        char64 content_hash PK
+        varchar window PK
+        int part PK
+    }
     pending_document_deletes {
         varchar name PK "Gemini document resource name"
     }
@@ -158,7 +162,7 @@ erDiagram
         char64 content_hash "SHA-256 of normalized .md"
         text markdown_content
         varchar remote_file_id "nullable, Gemini document name"
-        int chunk_count "default 0, estimated"
+        int chunk_count "Published parts or legacy estimate"
         datetime zendesk_updated_at "nullable, UTC metadata"
         varchar sync_status "synced | pending | failed"
         datetime created_at "UTC"
@@ -174,7 +178,7 @@ erDiagram
         int updated_count "default 0"
         int skipped_count "default 0"
         int uploaded_count "default 0"
-        int chunks_embedded "default 0, estimated"
+        int chunks_embedded "Confirmed parts or legacy estimate"
         text log_output "nullable, secret-redacted plain log"
         text error_message "nullable, secret-redacted summary"
         datetime started_at "UTC"
@@ -212,7 +216,8 @@ erDiagram
 - Use `sa.Integer` for generated primary keys and `sa.BigInteger` for 64-bit Zendesk IDs in `articles.external_id`.
 - Use `sa.JSON().with_variant(postgresql.JSONB(), "postgresql")` on `assistant_configs.starter_prompts` so `alembic upgrade head` works identically on PostgreSQL 16 and SQLite.
 - Add `import sqlmodel` to `backend/alembic/script.py.mako` and set `render_as_batch=(dialect == "sqlite")` in `backend/alembic/env.py`.
-- Revision `0001_initial_schema.py` creates the four application tables and their indexes. Revision `0002_pending_document_deletes.py` tracks superseded Gemini resources by name and renamed Markdown files by slug and hash. The worker reuses active versions on a content rollback and defers matching uploads that Gemini is still indexing.
+- Revision `0001` creates the four initial application tables. Revision `0002` tracks superseded Gemini documents and Markdown files.
+- Revision [0003](backend/alembic/versions/0003_article_chunks.py) adds `article_chunks`. Existing articles gain published document mappings on sync. Revision [0004](backend/alembic/versions/0004_pending_chunk_uploads.py) adds `pending_chunk_uploads` for uploads awaiting confirmation.
 - Serialize startup migrations with the blocking `MIGRATION_LOCK_ID` lock (`RUN_MIGRATIONS=true` by default; tested on SQLite inside `pytest`).
 
 ### 4.3 Idempotent seeding (`backend/app/db/seed.py`)
@@ -251,7 +256,7 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 
 - Follow the [VPS setup](docs/architecture.md) to install the SSH override as `/opt/orbit-echo/docker-compose.override.yml`. Run `mkdir -p /opt/orbit-echo/logs` before installing [deploy/cron](deploy/cron) as `/etc/cron.d/orbit-echo`. The host runs the job daily at 09:00 in `Asia/Ho_Chi_Minh` (02:00 UTC). Compose loads both files from `/opt/orbit-echo`. [Logrotate](deploy/logrotate) keeps 14 daily logs.
 - A missing Gemini key makes the scheduled sync record a failed run and exit with code 1. Use `docker compose run --rm -T job main.py --prepare` to stage Markdown explicitly.
-- `GET /api/sync/runs/latest/log` returns the latest completed run and the five most recent completed cron runs. Each cron entry includes added, updated, skipped and uploaded counts. The response uses `text/plain` and `Cache-Control: no-store`.
+- `GET /api/sync/runs/latest/log` returns the latest completed non-demo run and up to five completed cron summaries. Each summary includes the article and chunk counts. The response uses `text/plain` and `Cache-Control: no-store`.
 - **Public tunnel security:**
   - `POST /api/chat`: rate-limited per client using `CF-Connecting-IP` (fallback `request.client.host` in local dev) with `--workers 1` (`20 req/min/IP`), plus a global daily cap (`200 req/day`). Pydantic strictly validates `message` (`<= 1000` chars), `history` (`<= 6` turns, `role: Literal["user", "model"]`, per-turn `content <= 2000` chars), and total request text `<= 8000` chars.
   - `POST /api/sync/trigger`: returns `202 Accepted` with `{"run_id": ...}` via FastAPI `BackgroundTasks` (never blocks past Cloudflare's 100s timeout) and `409 Conflict` when locked. Protected by `X-Admin-Key` verified with `hmac.compare_digest` (fails closed with `503` when `ADMIN_API_KEY` is unset).
@@ -283,14 +288,16 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │   │   ├── script.py.mako          # includes import sqlmodel
 │   │   └── versions/
 │   │       ├── 0001_initial_schema.py
-│   │       └── 0002_pending_document_deletes.py
+│   │       ├── 0002_pending_document_deletes.py
+│   │       ├── 0003_article_chunks.py
+│   │       └── 0004_pending_chunk_uploads.py
 │   └── app/
 │       ├── config.py               # AliasChoices(GEMINI_API_KEY, GOOGLE_API_KEY, API_KEY)
 │       ├── api/
 │       │   ├── main.py             # FastAPI app, CF-Connecting-IP limiter, SPA static mount
 │       │   └── routes/
 │       │       ├── health.py
-│       │       ├── sync.py         # /api/sync/runs/latest/log registered before /{id}
+│       │       ├── sync.py         # Latest log, run history and manual trigger
 │       │       ├── articles.py
 │       │       └── chat.py         # Stateless POST /api/chat
 │       ├── db/
@@ -301,9 +308,9 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │       └── services/
 │           ├── scraper.py          # Zendesk paginated client + YouTube coverage merge
 │           ├── cleaner.py          # Pre-strip DOM + markdownify + canonical URL + SHA-256
-│           ├── gemini_store.py     # File Search Store bootstrap, upload, atomic swap, reconcile
-│           ├── assistant.py        # interactions.create + dual-channel citation extractor
-│           └── sync_pipeline.py    # Locked end-to-end sync + redacted logging
+│           ├── gemini_store.py     # Split Markdown, list documents and verify uploads
+│           ├── assistant.py        # File Search answers and citation validation
+│           └── sync_pipeline.py    # Reconcile uploads, publish versions and record counts
 ├── frontend/
 │   ├── package.json
 │   ├── vite.config.ts
@@ -311,11 +318,12 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │       ├── App.tsx
 │       ├── api/
 │       └── components/
-│           ├── layout/             # AppHeader, NavTabs, SyncStatusPill
-│           ├── markdown/           # MarkdownRenderer, CodeBlock, CitationList
-│           ├── chat/               # OptiBotChatView (full/widget container toggle), StarterPrompts
-│           ├── kb/                 # ArticleList, ArticleInspector (Rendered | Raw .md)
-│           └── sync/               # SyncKpiCards, SyncRunsTable, TerminalLogPanel, AdminKeyModal
+│           ├── layout/             # Sidebar, Dialog
+│           ├── guide/              # GuideCenter, Guide and tour definitions
+│           ├── markdown/           # MarkdownRenderer, CodeBlock, CopyButton
+│           ├── chat/               # OptiBotChatView and browser history
+│           ├── kb/                 # ArticleInspector (Rendered | Raw .md)
+│           └── sync/               # SyncLogs and manual sync dialog
 └── tests/
     ├── test_cleaner.py             # Nav/ads stripping, headings, code blocks, relative links
     ├── test_db_migrations.py       # Alembic upgrade + seed_base/demo idempotency on SQLite
@@ -324,32 +332,40 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
     └── test_api.py                 # Public log route order, redaction, rate limit, X-Admin-Key
 ```
 
-### 6.2 REST API contract (9 lean endpoints)
+### 6.2 REST API contract
 
-| Method and path | Auth / Guard | Purpose |
+| Method and path | Access | Response |
 | :--- | :--- | :--- |
-| `GET /api/health` | Public | Checks DB connectivity and active store configuration. |
-| `GET /api/sync/runs/latest/log` | Public (`text/plain`) | **Phase 1 deliverable:** latest finished run summary + recent cron history, redacted. |
-| `GET /api/config/assistant` | Public | Returns verbatim `system_prompt`, `model_name`, chunking params, `starter_prompts`, article count. |
-| `POST /api/chat` | `CF-Connecting-IP` rate limit + daily cap | Stateless RAG turn (`message` <= 1000 chars, optional `history` <= 6 turns with `role: Literal["user", "model"]`, <= 2000 chars/turn, <= 8000 chars total). Returns `content_markdown` and up to 3 validated `citations`. |
-| `GET /api/articles` | Public | Lists and searches scraped articles (`?q=&status=`). |
-| `GET /api/articles/{slug}` | Public | Returns single article with `markdown_content`, `content_hash`, `chunk_count`, `source_url`. |
-| `GET /api/sync/runs` | Public | Lists sync run history with counts and status. |
-| `GET /api/sync/runs/{id}` | Public | Returns single run metadata, redacted `log_output`, and per-article `sync_run_items`. |
-| `POST /api/sync/trigger` | `X-Admin-Key` (`hmac.compare_digest`) | Enqueues async background delta sync (`202 Accepted` + `run_id`, or `409 Conflict` if locked). |
+| `GET /api/health` | Public | `database`, `store_configured` and `chat_ready`. Chat needs a key, a configured store and a synced article in that store. |
+| `GET /api/config/assistant` | Public | `model_name`, `max_tokens_per_chunk`, `max_overlap_tokens`, `starter_prompts`, `article_count` and `chat_ready`. The system prompt stays on the backend. |
+| `POST /api/chat` | Limits in section 5.3 | Accepts `message` and optional `history`. Returns `content_markdown` and up to three `citations` with `url`, `slug` and `title`. With `Accept: text/event-stream`, provisional `delta` events precede a final `done` result or an `error` event. |
+| `GET /api/articles` | Public | Filters titles and sections by `q` and sync state by `status`. Returns article summaries with `chunk_count` and `chunks_verified`. |
+| `GET /api/articles/{slug}` | Public | Article details including `markdown_content`, `content_hash`, `chunk_count` and `source_url`. The response excludes `remote_file_id`. |
+| `GET /api/sync/runs` | Public | Up to 100 recent runs with status, counts and redacted logs, newest first. |
+| `GET /api/sync/runs/latest/log` | Public | Redacted plain text with up to five completed cron summaries and the latest completed non-demo run, including failures. |
+| `GET /api/sync/runs/{run_id}` | Public | One run with redacted `log_output`, `error_message` and per-article `sync_run_items`. |
+| `POST /api/sync/trigger` | `X-Admin-Key` | Returns `202` and `run_id`, `409` if busy, `403` for an invalid key or `503` if a required key is missing. |
 
 ---
 
 ## 7. Markdown-first UI layout design
 
-### 7.1 Visual system (aligned with OptiSigns PDF page 2)
+### Current workspace
+
+The top bar's **Guide** opens the OptiBot guide center. It offers tours of the workspace, chat, Knowledge Base and Sync Logs. The browser saves completed tours in `localStorage` under `optibot.guide.v1`. [Tour definitions](frontend/src/components/guide/tours.ts)
+
+- **Chat** streams a draft and replaces it with the final answer. Select a citation to open the article in Knowledge Base.
+- **Knowledge Base** shows a verified count when the article is synced and its positive `chunk_count` equals the number of `article_chunks` rows. The list labels other counts as estimates. A filtered total is an estimate if it includes an unverified positive count.
+- **Sync Logs** shows the selected run's counts and delta items. The copy button always links to the latest completed non-demo run. Older estimated counts retain their label.
+
+### 7.1 Original visual design and wireframes
 
 - **Theme:** Clean light SaaS matching OptiSigns dashboard and widget.
 - **Colors:** Primary Opti Emerald `#00A86B` (hover `#059669`, soft tint `#ECFDF5`), canvas `#F8FAFC`, surface `#FFFFFF`, border `#E2E8F0`, primary text `#0F172A`, muted text `#475569`.
 - **Delta badges:** `Added/Synced` `#059669`, `Updated` `#D97706`, `Skipped` `#64748B`, `Failed` `#DC2626`.
 - **Typography:** `Inter` for UI and rendered Markdown prose; `JetBrains Mono` for `<slug>.md`, SHA-256 hashes, code blocks, and terminal sync logs.
 
-### 7.2 Three focused tabs (zero duplicate components)
+### 7.2 Original three-tab proposal
 
 To stay inside 8 hours while preserving the authentic OptiBot look from PDF page 2, Chat Studio and the OptiSigns Floating Widget share **one component** (`OptiBotChatView`) with a single layout toggle (`Wide` vs `Widget 380x580`). Clicking any citation jumps directly to Tab 2 on that article (no separate slide-over drawer).
 
@@ -360,7 +376,7 @@ To stay inside 8 hours while preserving the authentic OptiBot look from PDF page
 | OptiBot Mini-Clone   | [Chat]  [Knowledge Base (35)]  [Sync Logs] | [Synced 2h ago] [Widget View] |
 +---------------------------------------------------------------------------------------------------+
 |  +---------------------------------------------------------------------------------------------+  |
-|  | Contact Support Team   | OptiBot Guardrails: Docs-only · <= 5 bullets · <= 3 URLs  [Prompt] |  |
+|  | Contact Support Team   | OptiBot Guardrails: Docs-only · <= 5 bullets · <= 3 URLs           |  |
 |  | Have a problem? Call our Houston team: (832) 410-8132 · support@optisigns.com               |  |
 |  +---------------------------------------------------------------------------------------------+  |
 |  | [Bot] Hi, I am OptiBot. Ask about OptiSigns features like "YouTube video" or "caching".     |  |
@@ -430,28 +446,28 @@ To stay inside 8 hours while preserving the authentic OptiBot look from PDF page
 
 ### 7.3 Markdown rendering and XSS security rules
 
-| Element | Frontend rule (`MarkdownRenderer.tsx` and `CitationList.tsx`) |
+| Element | Frontend rule (`MarkdownRenderer.tsx` and `OptiBotChatView.tsx`) |
 | :--- | :--- |
-| Raw HTML | Do not install `rehype-raw`. Keep `react-markdown` raw-HTML escaping enabled. |
+| Raw HTML | `react-markdown` skips raw HTML with `skipHtml`. |
 | Rehype plugin order | Enforce exact order `rehypePlugins={[rehypeSanitize, rehypeHighlight]}` so HTML is sanitized before syntax classes (`hljs-*`) are injected. |
 | Relative links | Resolve only when `href.startsWith("/") && !href.startsWith("//")` (blocks protocol-relative `//evil.com`) to `https://support.optisigns.com${href}` with `target="_blank" rel="noopener noreferrer"`. Keep relative links untouched in the raw `.md` file. |
-| Citation URLs (`Article URL:`) | Parse with the `URL` constructor on both backend and frontend. Allow only `https:` protocol and hosts `support.optisigns.com` or `optisigns.com` (reject `javascript:` or untrusted domains). Display the literal `Article URL: https://...` text inside each citation card and link its `[Inspect .md]` button to Tab 2. |
+| Citation URLs (`Article URL:`) | Only HTTPS links to `support.optisigns.com` and `optisigns.com` pass source validation. **Inspect .md** opens the article by slug. |
 | Fenced code blocks | Syntax highlight via `rehype-highlight` with language label and a `Copy` button. |
 
 ---
 
-## 8. Eight-hour phased execution plan
+## 8. Original eight-hour phased execution plan
 
 | Phase | Budget | Deliverable and verification gate | Checkpoints and points |
 | :--- | :--- | :--- | :--- |
 | **Pre-flight: Task 0 warm-up** | 15 min | Create free `optisigns.com` trial, test real OptiBot, create `aistudio.google.com` API key, and verify `.md` upload with a 1-file Gemini File Search smoke test. | **[ASK USER: CP-1]** Eliminates API surprises early. |
 | **Phase 1: Core pipeline + public log link (Hard Cut-Line)** | 4h 30m | 4 `SQLModel` tables + portable `Alembic` migration + `seed --mode base` -> Zendesk scraper + cleaner saving `{DATA_DIR}/articles/<slug>.md` (guaranteed >= 30 articles + YouTube guide) -> Gemini File Search uploader (`chunking_config` + `custom_metadata` + atomic upload-then-delete with `force=True` + reconcile) -> `assistant.py` CLI (`python -m app.services.assistant "How do I add a YouTube video?"`) -> `main.py` + standalone root `Dockerfile` (`docker run -e API_KEY=... main.py` exits `0`) -> minimal FastAPI `/api/health` + `/api/sync/runs/latest/log` + `vps70` Compose + `cloudflared` + `crontab` -> Task 2 sanity check screenshots -> `pytest` suite. | **[ASK USER: CP-2]** Locks **75/75 points** before any UI work. |
 | **Phase 2: Extra-credit Fullstack Markdown UI** | 2h 15m | Add `POST /api/chat`, `GET /api/articles`, `GET /api/sync/runs`, `POST /api/sync/trigger` -> build 3-tab React Markdown UI (`OptiBotChatView` with `Wide`/`Widget` toggle, `ArticleInspector`, `SyncLogs`) -> bundle `frontend/dist` in `Dockerfile.api` -> verify live through `cloudflared`. | **[ASK USER: CP-3]** Strong Fullstack extra credit without risking core score. |
-| **Phase 3: Deliverables and submission** | 1h 00m | Write `README.md` strictly <= 1 page covering all 5 PDF items (`setup`, `how to run locally` with `docker run -e API_KEY=... main.py`, `chunking strategy` with 512-word unit and estimation formula, `public daily job logs link`, `screenshots with cited URLs`); move extra-credit architecture notes to `docs/architecture.md`; verify `.env.sample`, cryptic repo name/description/topics (no `optisigns`), clean commits; record demo video (per recruitment email). | **[ASK USER: CP-4]** Completes every PDF and email deliverable. |
+| **Phase 3: Deliverables and submission** | 1h 00m | Cover setup, local Docker usage, chunking, public logs and screenshots with cited URLs in `README.md`. Include deployment details in [the VPS guide](docs/architecture.md). Verify `.env.sample`, repository naming and commits. Record the demo video. | **[ASK USER: CP-4]** Submission links and repository. |
 
 ---
 
-## 9. User input and secret checkpoints for the implementing model
+## 9. Original user input and secret checkpoints
 
 > [!CAUTION]
 > **Model handling rules for secrets and external actions**
