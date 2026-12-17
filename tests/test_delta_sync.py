@@ -360,10 +360,13 @@ def test_prepare_retries_cleanup_after_rename(settings, engine, monkeypatch):
     assert (settings.articles / f"{renamed.slug}.md").exists()
 
 
-@pytest.mark.parametrize("title", ["Original", "Intermediate"])
+@pytest.mark.parametrize(
+    "title,republish",
+    [("Original", False), ("Intermediate", False), ("Original", True)],
+)
 @pytest.mark.parametrize("remove", [False, True])
 def test_prepare_tracks_staged_markdown_over_published_article(
-    settings, engine, monkeypatch, title, remove
+    settings, engine, monkeypatch, title, republish, remove
 ):
     def article(n, heading, body):
         return clean(
@@ -398,6 +401,10 @@ def test_prepare_tracks_staged_markdown_over_published_article(
     assert path.read_bytes() == staged.markdown_content.encode()
     with Session(engine) as session:
         assert session.exec(select(Article)).one().content_hash == old.content_hash
+    if republish:
+        current = article(31, "Original", "Republished")
+        sync([current])
+        assert path.read_bytes() == current.markdown_content.encode()
     settings.max_articles = 0
     live = [article(i, "Guide", "Help") for i in range(1, 31)] if remove else [final]
     sync(live)

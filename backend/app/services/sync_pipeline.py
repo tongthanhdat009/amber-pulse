@@ -92,6 +92,13 @@ def update_article(session: Session, row: Article, doc: Document):
     row.sqlmodel_update(doc.model_dump())
 
 
+def publish_markdown(session: Session, doc: Document, directory: Path):
+    doc.write(directory)
+    staged = session.get(PendingMarkdownDelete, doc.slug)
+    if staged:
+        session.delete(staged)
+
+
 def cleanup_markdown(
     session: Session, directory: Path, prepared: set[str] | None = None
 ) -> int:
@@ -270,7 +277,7 @@ def sync_article(
             )
         )
         session.flush()
-        doc.write(directory)
+        publish_markdown(session, doc, directory)
         session.commit()
     except SYNC_ERRORS as exc:
         session.rollback()
@@ -493,18 +500,20 @@ def prepare(engine: Engine, settings: Settings):
         started_at = now()
         docs = discover(session, settings)
         for doc in docs:
-            doc.write(settings.articles)
             row = session.exec(
                 select(Article).where(Article.external_id == doc.external_id)
             ).one_or_none()
+            if row and row.remote_file_id and row.content_hash != doc.content_hash:
+                doc.write(settings.articles)
+                session.merge(
+                    PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
+                )
+                continue
+            publish_markdown(session, doc, settings.articles)
             if not row:
                 session.add(Article(**doc.model_dump(), created_at=started_at))
             elif not row.remote_file_id:
                 update_article(session, row, doc)
-            elif row.content_hash != doc.content_hash:
-                session.merge(
-                    PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
-                )
         session.commit()
         if cleanup_markdown(session, settings.articles, {doc.slug for doc in docs}):
             raise OSError("Could not remove superseded Markdown files")
