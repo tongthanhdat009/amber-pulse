@@ -1,7 +1,6 @@
 import re
 import time
 from collections import defaultdict
-from math import ceil
 from pathlib import Path
 
 from google import genai
@@ -25,9 +24,27 @@ def get_client(settings: Settings):
     )
 
 
-def chunk_estimate(md: str, size=400, overlap=60) -> int:
-    words = len(md.split())
-    return max(1, ceil((words - overlap) / (size - overlap))) if words else 0
+def _validate_window(size: int, overlap: int) -> None:
+    if not 0 <= overlap < size:
+        raise ValueError(
+            "Chunk overlap must be nonnegative and smaller than the window"
+        )
+
+
+def split_markdown(md: str, size: int = 400, overlap: int = 60) -> list[str]:
+    """Slice the original Markdown so whitespace and line breaks survive."""
+    _validate_window(size, overlap)
+    starts = [word.start() for word in re.finditer(r"\S+", md)]
+    if not starts:
+        return []
+    starts[0] = 0
+    chunks = []
+    first = 0
+    while first + size < len(starts):
+        chunks.append(md[starts[first] : starts[first + size]])
+        first += size - overlap
+    chunks.append(md[starts[first] :])
+    return chunks
 
 
 def metadata(doc: types.Document) -> dict:
@@ -36,10 +53,7 @@ def metadata(doc: types.Document) -> dict:
 
 class Store:
     def __init__(self, client, config: AssistantConfig):
-        if not 0 <= config.max_overlap_tokens < config.max_tokens_per_chunk:
-            raise ValueError(
-                "Chunk overlap must be nonnegative and smaller than the window"
-            )
+        _validate_window(config.max_tokens_per_chunk, config.max_overlap_tokens)
         self.client = client
         self.stores = client.file_search_stores
         self.window = {
@@ -58,8 +72,12 @@ class Store:
         if not self.name:
             raise ValueError("No store name returned")
 
-    def chunk_estimate(self, md: str) -> int:
-        return chunk_estimate(
+    @property
+    def window_id(self) -> str:
+        return f"{self.window['max_tokens_per_chunk']}:{self.window['max_overlap_tokens']}"
+
+    def chunks(self, md: str) -> list[str]:
+        return split_markdown(
             md, self.window["max_tokens_per_chunk"], self.window["max_overlap_tokens"]
         )
 
@@ -110,12 +128,21 @@ class Store:
             "content_hash": article.content_hash,
             "optibot_store": self.name,
         }
+        part = re.fullmatch(rf"{re.escape(article.slug)}\.part-([0-9]+)\.md", path.name)
+        if part:
+            fields["part"] = str(int(part[1]))
+            fields["window"] = self.window_id
         config = {
             "display_name": path.name,
             "custom_metadata": [
                 {"key": key, "string_value": value} for key, value in fields.items()
             ],
-            "chunking_config": {"white_space_config": self.window},
+            "chunking_config": {
+                "white_space_config": {
+                    "max_tokens_per_chunk": 512,
+                    "max_overlap_tokens": 0,
+                }
+            },
         }
         try:
             op = self.stores.upload_to_file_search_store(
@@ -146,6 +173,14 @@ class Store:
             name = f"{self.name}/documents/{name}"
         if not name.startswith(self.name + "/documents/"):
             raise ValueError("Unexpected document parent")
+        document = self.stores.documents.get(name=name)
+        while document.state == "STATE_PENDING":
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Indexing deadline reached")
+            time.sleep(2)
+            document = self.stores.documents.get(name=name)
+        if document.name != name or document.state != "STATE_ACTIVE":
+            raise RuntimeError("File indexing failed")
         return name
 
     def delete(self, name: str):

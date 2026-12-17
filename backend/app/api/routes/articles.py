@@ -3,7 +3,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from sqlmodel import Session, select
 
-from app.db.models import Article
+from app.db.models import Article, ArticleChunk
 
 router = APIRouter()
 
@@ -20,6 +20,10 @@ def articles(
         Article.title,
         Article.section_name,
         Article.chunk_count,
+        select(ArticleChunk.name)
+        .where(ArticleChunk.article_id == Article.id)
+        .exists()
+        .label("chunks_verified"),
         Article.sync_status,
         Article.updated_at,
     ).order_by(Article.title)

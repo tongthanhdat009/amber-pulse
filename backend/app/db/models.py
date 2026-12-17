@@ -40,6 +40,12 @@ class Article(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=now)
 
 
+class ArticleChunk(SQLModel, table=True):
+    __tablename__ = "article_chunks"
+    name: str = Field(primary_key=True)
+    article_id: int = Field(foreign_key="articles.id", ondelete="CASCADE", index=True)
+
+
 class PendingDocumentDelete(SQLModel, table=True):
     __tablename__ = "pending_document_deletes"
     name: str = Field(primary_key=True)

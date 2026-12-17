@@ -25,7 +25,7 @@ def test_orphans_removed_only_on_full_scan(engine, settings):
     store = Mock()
     store.name = "fileSearchStores/test"
     prefix = store.name + "/documents/"
-    store.chunk_estimate.return_value = 1
+    store.chunks.side_effect = lambda md: [md]
     store.upload.side_effect = lambda doc, path: prefix + str(doc.external_id)
     orphan = types.Document(name=prefix + "obsolete", state="STATE_ACTIVE")
     with Session(engine, expire_on_commit=False) as session:
@@ -94,7 +94,7 @@ def test_failed_first_upload_and_interrupted_run(settings, engine):
     )
     store = Mock()
     store.name = "fileSearchStores/test"
-    store.chunk_estimate.return_value = 1
+    store.chunks.side_effect = lambda md: [md]
     store.inventory.return_value = {}
     store.upload.side_effect = TimeoutError()
     run_id, lease = reserve(engine, settings, "cli")

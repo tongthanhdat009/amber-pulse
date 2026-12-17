@@ -6,7 +6,7 @@ from app.db.models import Article, AssistantConfig
 from app.db.seed import chat_ready, config_row, initialize
 from app.services.assistant import Sources, answer, finalize_answer
 from app.services.cleaner import clean
-from app.services.gemini_store import Store, chunk_estimate
+from app.services.gemini_store import Store, split_markdown
 from google.genai import types
 from pydantic import SecretStr
 from sqlmodel import Session
@@ -97,6 +97,9 @@ def test_store_and_citations(engine, tmp_path):
     stores = client.file_search_stores
     stores.list.return_value = []
     stores.create.return_value.name = "fileSearchStores/kb"
+    stores.documents.get.return_value = types.Document(
+        name="fileSearchStores/kb/documents/sample", state="STATE_ACTIVE"
+    )
     stores.upload_to_file_search_store.return_value = (
         types.UploadToFileSearchStoreOperation(
             done=True,
@@ -118,7 +121,7 @@ def test_store_and_citations(engine, tmp_path):
         assert name == "fileSearchStores/kb/documents/sample"
         args = stores.upload_to_file_search_store.call_args.kwargs["config"]
         parsed = types.UploadToFileSearchStoreConfig(**args)
-        assert parsed.chunking_config.white_space_config.max_overlap_tokens == 60
+        assert parsed.chunking_config.white_space_config.max_overlap_tokens == 0
         assert {field.key: field.string_value for field in parsed.custom_metadata} == {
             "source_url": doc.source_url,
             "slug": doc.slug,
@@ -170,18 +173,67 @@ def test_store_and_citations(engine, tmp_path):
         assert answer(client, session, config, "test", [])["citations"] == []
 
 
-def test_estimate():
-    assert [chunk_estimate("w " * i) for i in (0, 1, 400, 401, 740, 741)] == [
-        0,
-        1,
-        1,
-        2,
-        2,
-        3,
+def test_pending_upload_that_fails_is_not_reported_as_indexed(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.services.gemini_store.time.sleep", lambda _: None)
+    client = Mock()
+    stores = client.file_search_stores
+    config = AssistantConfig(
+        model_name="test", file_search_store_name="fileSearchStores/kb"
+    )
+    store = Store(client, config)
+    name = store.name + "/documents/example"
+    stores.upload_to_file_search_store.return_value = (
+        types.UploadToFileSearchStoreOperation(
+            done=True,
+            response=types.UploadToFileSearchStoreResponse(document_name=name),
+        )
+    )
+    stores.documents.get.side_effect = [
+        types.Document(name=name, state="STATE_PENDING"),
+        types.Document(name=name, state="STATE_FAILED"),
     ]
+    article = clean(
+        {
+            "id": 1,
+            "title": "Example",
+            "body": "sample",
+            "html_url": "https://optisigns.com/help",
+        }
+    )
+    with pytest.raises(RuntimeError):
+        store.upload(article, article.write(tmp_path))
 
 
-def test_estimate_uses_saved_upload_window_after_restart(engine, settings):
+def test_split_markdown():
+    words = [str(i) for i in range(741)]
+    chunks = split_markdown(" ".join(words))
+    assert [chunk.split() for chunk in chunks] == [
+        words[:400],
+        words[340:740],
+        words[680:],
+    ]
+    assert split_markdown(" \n\t") == []
+    assert split_markdown("") == []
+    assert split_markdown("one") == ["one"]
+    assert len(split_markdown("w " * 740)) == 2
+
+
+def test_split_preserves_markdown():
+    md = "  # Title\n\n- one\t two  \n    three\n"
+    assert split_markdown(md, 4, 1) == [
+        "  # Title\n\n- one\t ",
+        "one\t two  \n    three\n",
+    ]
+    assert "".join(split_markdown(md, 2, 0)) == md
+
+
+@pytest.mark.parametrize(("size", "overlap"), [(0, 0), (2, -1), (2, 2), (2, 3)])
+def test_invalid_split_window(size, overlap):
+    with pytest.raises(ValueError):
+        split_markdown("one two", size, overlap)
+
+
+def test_chunks_use_saved_upload_window_after_restart(engine, settings):
     with Session(engine) as session:
         config = config_row(session)
         config.file_search_store_name = "fileSearchStores/kb"
@@ -191,7 +243,7 @@ def test_estimate_uses_saved_upload_window_after_restart(engine, settings):
     initialize(engine, settings)
     with Session(engine) as session:
         store = Store(Mock(), config_row(session))
-        assert [store.chunk_estimate("w " * i) for i in (100, 101, 180, 181)] == [
+        assert [len(store.chunks("w " * i)) for i in (100, 101, 180, 181)] == [
             1,
             2,
             2,

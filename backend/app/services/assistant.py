@@ -8,13 +8,14 @@ from google.genai._interactions import APIStatusError, APITimeoutError
 from sqlmodel import Session, select
 
 from app.config import Settings
-from app.db.models import Article, AssistantConfig, in_store
+from app.db.models import Article, ArticleChunk, AssistantConfig, in_store
 from app.db.seed import config_row
 from app.db.session import database
 from app.services.cleaner import valid_url
 from app.services.gemini_store import get_client
 
 CITATION = re.compile(r"(?im)^[ \t>*•-]*Article URL:.*$")
+ARTICLE_SUFFIX = re.compile(r"(?:\.part-[0-9]{4,})?\.md\Z")
 ARTICLE_LINK = re.compile(r"""https://[^\s)<>"'\]*`]+""")
 
 
@@ -186,7 +187,7 @@ def finalize_answer(
     # Gemini also cites inline Markdown links without a standalone Article URL line.
     urls.extend(link.rstrip(".,;:!?") for link in ARTICLE_LINK.findall(content))
     content = CITATION.sub("", content).strip()
-    slugs = [name.removesuffix(".md") for name in filenames]
+    slugs = [ARTICLE_SUFFIX.sub("", name) for name in filenames]
     urls = list(dict.fromkeys(url.partition("#")[0] for url in urls if valid_url(url)))
     rows = session.exec(
         select(Article).where(
@@ -194,7 +195,10 @@ def finalize_answer(
             in_store(Article.remote_file_id, config.file_search_store_name),
             (Article.source_url.in_(urls))
             | (Article.slug.in_(slugs))
-            | (Article.remote_file_id.in_(filenames)),
+            | (Article.remote_file_id.in_(filenames))
+            | Article.id.in_(
+                select(ArticleChunk.article_id).where(ArticleChunk.name.in_(filenames))
+            ),
         )
     ).all()
     by_url = {row.source_url: row for row in rows if valid_url(row.source_url)}

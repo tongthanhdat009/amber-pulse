@@ -13,6 +13,7 @@ from sqlmodel import Session, func, select
 from app.config import Settings
 from app.db.models import (
     Article,
+    ArticleChunk,
     PendingDocumentDelete,
     PendingMarkdownDelete,
     SyncRun,
@@ -48,10 +49,13 @@ def redact(text: str | None) -> str:
 
 
 def summary(run: SyncRun):
+    label = "Chunks embedded"
+    if "Estimated chunks embedded:" in (run.log_output or ""):
+        label = "Estimated chunks embedded"
     return (
         f"Articles fetched: {run.articles_fetched} | Added: {run.added_count} | Updated: {run.updated_count}"
         f" | Skipped: {run.skipped_count} | Uploaded: {run.uploaded_count}"
-        f" | Estimated chunks embedded: {run.chunks_embedded}"
+        f" | {label}: {run.chunks_embedded}"
     )
 
 
@@ -109,6 +113,39 @@ def cleanup_markdown(session: Session, directory: Path) -> int:
     return failures
 
 
+def matching_parts(doc: Document, remote: list, window: str | None):
+    active = {}
+    pending = set()
+    for item in remote:
+        fields = metadata(item)
+        if (
+            fields.get("content_hash") != doc.content_hash
+            or fields.get("window") != window
+        ):
+            continue
+        part = fields.get("part") if window else "1"
+        if item.state == "STATE_ACTIVE":
+            active.setdefault(part, item.name)
+        elif item.state == "STATE_PENDING":
+            pending.add(part)
+    return active, pending
+
+
+def publish_parts(session: Session, row: Article, names: list[str], remote: list):
+    previous = session.exec(
+        select(ArticleChunk).where(ArticleChunk.article_id == row.id)
+    ).all()
+    current = set(names)
+    for part in previous:
+        if part.name not in current:
+            session.delete(part)
+    for name in current.difference(part.name for part in previous):
+        session.add(ArticleChunk(name=name, article_id=row.id))
+    for item in remote:
+        if item.name not in current and item.state != "STATE_PENDING":
+            session.merge(PendingDocumentDelete(name=item.name))
+
+
 def sync_article(
     session: Session,
     run: SyncRun,
@@ -120,58 +157,57 @@ def sync_article(
     row = session.exec(
         select(Article).where(Article.external_id == doc.external_id)
     ).one_or_none()
-    versions = {
-        item.name: metadata(item).get("content_hash")
-        for item in remote
-        if item.state == "STATE_ACTIVE"
-    }
-    active = [name for name, digest in versions.items() if digest == doc.content_hash]
-    current = (
-        row
-        and row.remote_file_id in active
-        and row.sync_status == "synced"
-        and row.content_hash == doc.content_hash
-    )
-    uploaded = False
-    chunks = store.chunk_estimate(doc.markdown_content)
+    chunks = store.chunks(doc.markdown_content)
+    window = store.window_id if len(chunks) > 1 else None
+    active, pending = matching_parts(doc, remote, window)
+    uploaded = 0
+    names = []
     try:
-        if current:
-            name = row.remote_file_id
-            action = "skipped"
+        if not chunks:
+            raise ValueError("Empty Markdown article")
+        with TemporaryDirectory() as staging:
+            for index, chunk in enumerate(chunks, 1):
+                key = str(index)
+                if key in active:
+                    names.append(active[key])
+                    continue
+                if key in pending:
+                    raise RuntimeError("Matching upload is still indexing")
+                suffix = f".part-{index:04d}" if window else ""
+                path = Path(staging) / f"{doc.slug}{suffix}.md"
+                path.write_bytes(chunk.encode())
+                names.append(store.upload(doc, path))
+                uploaded += 1
+        name = names[0]
+        if not row or not row.remote_file_id:
+            action = "added"
+        elif (
+            uploaded
+            or row.remote_file_id != name
+            or row.content_hash != doc.content_hash
+            or row.sync_status != "synced"
+        ):
+            action = "updated"
         else:
-            if active:
-                name = active[0]
-            elif any(
-                item.state == "STATE_PENDING"
-                and metadata(item).get("content_hash") == doc.content_hash
-                for item in remote
-            ):
-                raise RuntimeError("Matching upload is still indexing")
-            else:
-                with TemporaryDirectory() as staging:
-                    name = store.upload(doc, doc.write(Path(staging)))
-                    uploaded = True
-            action = "updated" if row and row.remote_file_id else "added"
+            action = "skipped"
         doc.write(directory)
         if row is None:
             row = Article(**doc.model_dump())
             session.add(row)
-        elif not current:
+        elif action != "skipped":
             update_article(session, row, doc)
         row.zendesk_updated_at = doc.zendesk_updated_at
         row.section_name = doc.section_name
-        row.chunk_count = chunks
+        row.chunk_count = len(chunks)
         row.sync_status = "synced"
         row.remote_file_id = name
-        if not current:
+        if action != "skipped":
             row.updated_at = now()
         session.flush()
-        for item in remote:
-            if item.name != name and item.state != "STATE_PENDING":
-                session.merge(PendingDocumentDelete(name=item.name))
+        publish_parts(session, row, names, remote)
         if uploaded:
             run.uploaded_count += 1
-            run.chunks_embedded += row.chunk_count
+            run.chunks_embedded += uploaded
         if action == "skipped":
             run.skipped_count += 1
         elif action == "added":
@@ -193,7 +229,7 @@ def sync_article(
         session.rollback()
         if uploaded:
             run.uploaded_count += 1
-            run.chunks_embedded += chunks
+            run.chunks_embedded += uploaded
         existing = session.exec(
             select(Article).where(Article.external_id == doc.external_id)
         ).one_or_none()
@@ -202,10 +238,18 @@ def sync_article(
                 **doc.model_dump(exclude={"content_hash"}), content_hash=""
             )
             session.add(existing)
-        previous_active = (
-            existing.remote_file_id
-            and versions.get(existing.remote_file_id) == existing.content_hash
+        previous = set(
+            session.exec(
+                select(ArticleChunk.name).where(ArticleChunk.article_id == existing.id)
+            )
         )
+        available = {
+            item.name
+            for item in remote
+            if item.state == "STATE_ACTIVE"
+            and metadata(item).get("content_hash") == existing.content_hash
+        }
+        previous_active = existing.remote_file_id in available and previous <= available
         existing.sync_status = "synced" if previous_active else "failed"
         session.flush()
         session.add(
@@ -214,7 +258,7 @@ def sync_article(
                 article_id=existing.id,
                 action="failed",
                 content_hash=doc.content_hash,
-                chunks_count=chunks if uploaded else 0,
+                chunks_count=uploaded,
                 detail=redact(f"{doc.slug} ({type(exc).__name__})"),
             )
         )
@@ -236,6 +280,7 @@ def cleanup_documents(
         return 0, deleted
     active = set(session.exec(select(Article.remote_file_id)))
     failures = 0
+    active.update(session.exec(select(ArticleChunk.name)))
     for item in pending:
         if item.name in deferred:
             continue
@@ -268,7 +313,8 @@ def apply_delta(
             in_store(PendingDocumentDelete.name, store.name)
         )
     )
-    inventory = store.inventory(set(known_names).union(queued))
+    parts = session.exec(select(ArticleChunk.name))
+    inventory = store.inventory(set(known_names).union(queued, parts))
     errors = 0
     deferred = set()
     for doc in docs:

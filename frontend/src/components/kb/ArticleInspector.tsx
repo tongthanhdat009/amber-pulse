@@ -92,7 +92,10 @@ export function ArticleInspector({ initial }: { initial: string }) {
           <div>
             <span>
               {articles.length} articles ·{" "}
-              {articles.reduce((sum, a) => sum + a.chunk_count, 0)} est. chunks
+              {articles.reduce((sum, a) => sum + a.chunk_count, 0)}{" "}
+              {articles.some((a) => a.chunk_count > 0 && !a.chunks_verified)
+                ? "est. chunks"
+                : "chunks"}
             </span>
             <select
               aria-label="Filter status"
@@ -121,7 +124,7 @@ export function ArticleInspector({ initial }: { initial: string }) {
                 {a.title}
                 <small>
                   <b className={a.sync_status}>{a.sync_status}</b>
-                  {a.chunk_count} est. chunks
+                  {a.chunk_count} {a.chunks_verified ? "chunks" : "est. chunks"}
                 </small>
               </span>
             </button>

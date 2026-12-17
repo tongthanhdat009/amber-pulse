@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import pytest
 from app.db.models import (
     Article,
+    ArticleChunk,
     AssistantConfig,
     PendingDocumentDelete,
     SyncRun,
@@ -77,7 +78,7 @@ def test_swap_adopt_retry_and_skip(settings, engine):
     store.name = "fileSearchStores/test"
     old_name = store.name + "/documents/old"
     new_name = store.name + "/documents/new"
-    store.chunk_estimate.return_value = 2
+    store.chunks.side_effect = lambda md: [md]
     store.inventory.return_value = {}
     store.upload.return_value = old_name
     old = types.Document(
@@ -100,7 +101,7 @@ def test_swap_adopt_retry_and_skip(settings, engine):
 
         run, _ = sync(original, [])
         assert run.added_count == run.uploaded_count == 1
-        assert run.chunks_embedded == 2
+        assert run.chunks_embedded == 1
         run, _ = sync(original, [old])
         assert run.skipped_count == 1 and store.upload.call_count == 1
         store.upload.side_effect = RuntimeError("key=topsecret")
@@ -262,7 +263,8 @@ def test_upload_is_counted_when_markdown_publish_fails(settings, engine):
     store.name = "fileSearchStores/test"
     store.inventory.return_value = {}
     store.upload.return_value = "fileSearchStores/test/documents/new"
-    store.chunk_estimate.return_value = 3
+    store.chunks.return_value = ["one", "two", "three"]
+    store.window_id = "400:60"
     with Session(engine) as session:
         run = SyncRun(trigger_type="cli")
         session.add(run)
@@ -361,7 +363,7 @@ def test_prepare_retries_cleanup_after_rename(settings, engine, monkeypatch):
 def test_cleanup_is_independent_for_successful_and_pending_articles(settings, engine):
     store = Mock()
     store.name = "fileSearchStores/kb"
-    store.chunk_estimate.return_value = 1
+    store.chunks.side_effect = lambda md: [md]
     prefix = store.name + "/documents/"
     source = {
         "id": 20,
@@ -397,3 +399,77 @@ def test_cleanup_is_independent_for_successful_and_pending_articles(settings, en
             prefix + "hold"
         ]
         store.upload.assert_not_called()
+
+
+def test_resume_split_migration_and_reuse_active_parts(settings, engine):
+    doc = clean(
+        {
+            "id": 42,
+            "title": "Guide",
+            "body": "word " * 760,
+            "html_url": "https://optisigns.com/42",
+        }
+    )
+    parent = "fileSearchStores/test"
+    store = Store(
+        Mock(), AssistantConfig(model_name="test", file_search_store_name=parent)
+    )
+    prefix = parent + "/documents/"
+    legacy = prefix + "old"
+    remote = []
+
+    def version(name, **extra):
+        fields = {
+            "content_hash": doc.content_hash,
+            "external_id": "42",
+            "optibot_store": parent,
+            "source_url": doc.source_url,
+            **extra,
+        }
+        return types.Document(
+            name=name,
+            state="STATE_ACTIVE",
+            custom_metadata=[{"key": k, "string_value": v} for k, v in fields.items()],
+        )
+
+    remote.append(version(legacy))
+    store.stores.documents.list.return_value = remote
+    attempts = []
+
+    def upload(article, path):
+        part = str(int(path.stem.split(".part-")[1]))
+        attempts.append(part)
+        if len(attempts) == 2:
+            raise TimeoutError()
+        name = prefix + part
+        remote.append(version(name, part=part, window=store.window_id))
+        return name
+
+    store.upload = upload
+    with Session(engine) as db:
+        db.add(Article(**doc.model_dump(), sync_status="synced", remote_file_id=legacy))
+        db.commit()
+
+    def sync(failures, uploaded):
+        with Session(engine) as db:
+            run = SyncRun(trigger_type="cli")
+            db.add(run)
+            db.commit()
+            assert apply_delta(db, run, settings, [doc], store) == failures
+            assert run.chunks_embedded == uploaded
+            assert run.uploaded_count == int(uploaded > 0)
+            return db.exec(select(Article)).one(), set(
+                db.exec(select(ArticleChunk.name))
+            )
+
+    row, names = sync(1, 1)
+    assert row.remote_file_id == legacy and row.sync_status == "synced" and not names
+    store.stores.documents.delete.assert_not_called()
+    row, names = sync(0, 2)
+    assert row.chunk_count == 3 and names == {prefix + str(i) for i in range(1, 4)}
+    store.stores.documents.delete.assert_called_once_with(
+        name=legacy, config={"force": True}
+    )
+    remote.pop(0)
+    assert sync(0, 0)[1] == names
+    assert attempts == ["1", "2", "2", "3"]

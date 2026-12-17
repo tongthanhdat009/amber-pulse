@@ -15,13 +15,16 @@ def test_sdk_roundtrip(settings, engine, respx_mock):
         {
             "id": 42,
             "title": "Example",
-            "body": "hello",
+            "body": "hello " * 400 + "last",
             "html_url": "https://optisigns.com/help",
         }
     )
     target = "https://generativelanguage.googleapis.com/upload/v1beta/mock"
     store_name = "fileSearchStores/demo"
     remote_name = store_name + "/documents/a"
+    respx_mock.get(url__regex=r".*/fileSearchStores/demo/documents/a$").respond(
+        json={"name": remote_name, "state": "STATE_ACTIVE"}
+    )
     upload = respx_mock.post(url__regex=r".*:uploadToFileSearchStore.*").respond(
         json={}, headers={"x-goog-upload-url": target}
     )
@@ -57,14 +60,25 @@ def test_sdk_roundtrip(settings, engine, respx_mock):
         config = config_row(session)
         config.file_search_store_name = store_name
         store = Store(client, config)
-        name = store.upload(doc, doc.write(settings.articles))
+        path = doc.write(settings.articles).with_suffix(".part-0001.md")
+        first, second = store.chunks(doc.markdown_content)
+        assert second.endswith("last\n")
+        path.write_bytes(first.encode())
+        name = store.upload(doc, path)
         assert name == remote_name
-        assert contents.calls.last.request.content == doc.markdown_content.encode()
+        content = contents.calls.last.request.content
+        assert content == first.encode()
+        assert len(content.split()) == 400
+        assert b"last" not in content
         body = json.loads(upload.calls.last.request.content)
         assert body["chunkingConfig"]["white_space_config"] == {
-            "max_tokens_per_chunk": 400,
-            "max_overlap_tokens": 60,
+            "max_tokens_per_chunk": 512,
+            "max_overlap_tokens": 0,
         }
+        fields = {item["key"]: item["string_value"] for item in body["customMetadata"]}
+        assert fields["part"] == "1"
+        assert fields["window"] == "400:60"
+        assert fields["content_hash"] == doc.content_hash
         respx_mock.get(url__regex=r".*/fileSearchStores/demo/documents.*").respond(
             json={
                 "documents": [

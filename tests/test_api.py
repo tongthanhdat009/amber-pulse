@@ -224,6 +224,19 @@ def test_streaming_chat(settings, respx_mock):
             "citations": [{"url": url, "title": "Guide", "slug": "first"}],
         }
         assert json.loads(upstream.calls.last.request.content)["stream"] is True
+        for filenames in (
+            ["first.md"],
+            ["fileSearchStores/test/documents/a"],
+            ["first.part-0002.md"],
+            ["first.part-0001.md", "first.part-0002.md"],
+        ):
+            references = delta(
+                "text_annotation_delta",
+                annotations=[
+                    {"type": "file_citation", "file_name": name} for name in filenames
+                ],
+            )
+            assert send(c, [*events[:-2], references, events[-1]]) == data
         interrupted = send(c, events[:-1])
         assert interrupted[:2] == data[:2]
         assert "detail" in interrupted[-1]

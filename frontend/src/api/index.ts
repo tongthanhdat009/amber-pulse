@@ -36,6 +36,7 @@ const article = z.object({
   title: z.string(),
   section_name: z.string().nullable(),
   chunk_count: z.number(),
+  chunks_verified: z.boolean().optional(),
   updated_at: z.string(),
   sync_status: z.enum(["pending", "synced", "failed"]),
 });

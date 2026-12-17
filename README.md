@@ -20,7 +20,7 @@ docker run --rm -v amber-data:/app/data -e API_KEY amber-pulse main.py
 
 The first run selects 50 recently updated articles including the YouTube guide. Every day at 09:00 Vietnam time (02:00 UTC), the worker checks known articles and discovers additions and edits since the last successful run started. It compares SHA-256 hashes and uploads changed Markdown through the Gemini File Search API.
 
-Windows of 400 words overlap by 60 to keep context across boundaries. Gemini reports active documents and bytes. Logs estimate chunks from whitespace-separated words, counting one for 1–400 words and `ceil((words - 60) / 340)` above 400.
+The worker splits Markdown into 400-word windows with 60 words of overlap for context. Each chunk is a separate Gemini document with the original article URL. Logs count source files and newly indexed chunks. Gemini does not expose its internal vector count. Retries reuse active chunks.
 
 ## How do I add a YouTube video?
 

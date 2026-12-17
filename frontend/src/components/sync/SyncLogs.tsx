@@ -61,7 +61,13 @@ function Metrics({ run }: { run?: Run }) {
     { name: "Articles fetched", Icon: BookOpen, value: run?.articles_fetched },
     { name: "Delta uploaded", Icon: CloudUpload, value: run?.uploaded_count },
     { name: "Skipped", Icon: SkipForward, value: run?.skipped_count },
-    { name: "Est. chunks embedded", Icon: Layers, value: run?.chunks_embedded },
+    {
+      name: run?.log_output.includes("Estimated chunks embedded:")
+        ? "Est. chunks embedded"
+        : "Chunks embedded",
+      Icon: Layers,
+      value: run?.chunks_embedded,
+    },
   ];
   return (
     <div className="metrics">
