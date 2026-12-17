@@ -12,7 +12,7 @@ import {
   Square,
 } from "lucide-react";
 import { sourceURL, type Config, type History } from "../../api";
-import { streamChat } from "../../api/streamChat";
+import { streamChat, type ChatProgress } from "../../api/streamChat";
 import { Mark } from "../layout/Sidebar";
 import MarkdownRenderer, { CopyButton } from "../markdown/MarkdownRenderer";
 
@@ -27,11 +27,11 @@ type Props = {
   inspect: (slug: string) => void;
 };
 
-type Pending = {
-  question: string;
-  content: string;
-  interruption?: string;
-};
+type Pending = { question: string } & (
+  | { phase: "searching" }
+  | ChatProgress
+  | { phase: "interrupted"; message: string }
+);
 
 const AnswerBody = memo(function AnswerBody({ content }: { content: string }) {
   return (
@@ -95,7 +95,7 @@ export function OptiBotChatView({
   const thread = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
-  const busy = !!pending && !pending.interruption;
+  const busy = !!pending && pending.phase !== "interrupted";
   const empty = !history.length && !pending;
 
   useLayoutEffect(() => () => active.current?.abort(), []);
@@ -119,19 +119,14 @@ export function OptiBotChatView({
     active.current = controller;
     follow.current = true;
     if (!retry) setDraft("");
-    setPending({ question, content: "" });
+    setPending({ question, phase: "searching" });
     input.current?.focus({ preventScroll: true });
-    let content = "";
     try {
       const result = await streamChat(
         question,
         history,
         controller.signal,
-        (text) => {
-          if (controller.signal.aborted) return;
-          content += text;
-          setPending({ question, content });
-        },
+        (progress) => setPending({ question, ...progress }),
       );
       if (controller.signal.aborted) return;
       save([
@@ -150,19 +145,21 @@ export function OptiBotChatView({
         error instanceof Error && error.name === "Error"
           ? error.message
           : "The connection was interrupted.";
-      setPending({ question, content, interruption });
+      setPending({ question, phase: "interrupted", message: interruption });
     } finally {
       if (active.current === controller) active.current = null;
     }
   }
 
   function stop() {
-    active.current?.abort();
+    if (!active.current || !pending) return;
+    active.current.abort();
     active.current = null;
-    setPending(
-      (previous) =>
-        previous && { ...previous, interruption: "Response stopped." },
-    );
+    setPending({
+      question: pending.question,
+      phase: "interrupted",
+      message: "Response stopped.",
+    });
     input.current?.focus();
   }
 
@@ -204,22 +201,25 @@ export function OptiBotChatView({
                     <Mark />
                     OptiBot
                   </h3>
-                  {pending.content && <AnswerBody content={pending.content} />}
+                  {pending.phase === "verified" && (
+                    <AnswerBody content={pending.content} />
+                  )}
                   {busy && (
                     <div className="generating" role="status">
-                      {pending.content ? (
+                      {pending.phase === "searching" &&
+                        "Searching support articles"}
+                      {pending.phase === "verifying" && "Verifying answer"}
+                      {pending.phase === "verified" && (
                         <span className="sr-only">Generating answer</span>
-                      ) : (
-                        "Searching support articles"
                       )}
                       <i />
                       <i />
                       <i />
                     </div>
                   )}
-                  {pending.interruption && (
+                  {pending.phase === "interrupted" && (
                     <div className="interruption" role="status">
-                      {pending.interruption}
+                      {pending.message}
                       <button
                         onClick={() => send(pending.question, true)}
                         disabled={!config.chat_ready}

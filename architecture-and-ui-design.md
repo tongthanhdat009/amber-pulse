@@ -105,7 +105,7 @@ You are OptiBot, the customer-support bot for OptiSigns.com.
    3. Create a dedicated File Search store with display name `optibot-kb-store` and persist its resource name in the database. A display name can match stores used by other projects.
 3. The worker calls `split_markdown` before uploading. It slices the original Markdown into windows of up to 400 whitespace-delimited words with 60 words of overlap by default. The next window starts 340 words later. Each slice preserves whitespace and line breaks. [Chunking and upload code](backend/app/services/gemini_store.py)
 4. Each chunk becomes one File Search document. Single chunks use `<slug>.md`. Multi-part files use `<slug>.part-0001.md` and subsequent part numbers. Each upload carries `source_url`, `slug`, `title`, `external_id`, the full article's `content_hash` and `optibot_store`. Multi-part uploads also carry `part` and `window` (default `400:60`). The SDK's `white_space_config` uses a 512-word limit and zero overlap per upload. Gemini keeps its internal vector count private.
-5. Chat uses `interactions.create` with `store=False` and the configured File Search store. A completed search without annotations triggers a Generate Content request for grounding metadata. The backend matches each reference against synced articles and their published documents in the configured store. It strips model-supplied links and appends up to three unique, validated `Article URL:` lines. Missing or mismatched evidence yields a request to rephrase and an empty citation list. [Answer validation](backend/app/services/assistant.py)
+5. Chat uses `interactions.create` with `store=False` and the configured File Search store. A completed search without annotations triggers a Generate Content request for grounding metadata. The backend checks references against published document IDs and part numbers. It strips model-supplied links and appends up to three unique, validated `Article URL:` lines. Lists over five items give way to a link to the verified guide. Missing or mismatched evidence yields a request to rephrase and an empty citation list. [Answer validation](backend/app/services/assistant.py)
 6. **Task 2 verification.** Run `python -m app.services.assistant "How do I add a YouTube video?"` against the API-populated store. The [OptiBot answer](docs/optibot-youtube.jpg) uses File Search directly. The [Google AI Studio test](docs/ai-studio-youtube.jpg) uses the same system prompt with a manually supplied function response containing the indexed article’s relevant Markdown and URL.
 
 ### 3.4 Idempotent delta sync and crash recovery (Task 3)
@@ -134,6 +134,7 @@ erDiagram
     article_chunks {
         varchar name PK "Active Gemini document name"
         int article_id FK "ON DELETE CASCADE"
+        int part "One-based position, unique within article"
     }
     pending_chunk_uploads {
         varchar store_name PK
@@ -218,6 +219,7 @@ erDiagram
 - Add `import sqlmodel` to `backend/alembic/script.py.mako` and set `render_as_batch=(dialect == "sqlite")` in `backend/alembic/env.py`.
 - Revision `0001` creates the four initial application tables. Revision `0002` tracks superseded Gemini documents and Markdown files.
 - Revision [0003](backend/alembic/versions/0003_article_chunks.py) adds `article_chunks`. Existing articles gain published document mappings on sync. Revision [0004](backend/alembic/versions/0004_pending_chunk_uploads.py) adds `pending_chunk_uploads` for uploads awaiting confirmation.
+- Revision [0005](backend/alembic/versions/0005_article_chunk_parts.py) identifies part 1 by `remote_file_id`. The next sync reads the other part numbers from Gemini metadata, including for unchanged articles.
 - Serialize startup migrations with the blocking `MIGRATION_LOCK_ID` lock (`RUN_MIGRATIONS=true` by default; tested on SQLite inside `pytest`).
 
 ### 4.3 Idempotent seeding (`backend/app/db/seed.py`)
@@ -290,7 +292,8 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │   │       ├── 0001_initial_schema.py
 │   │       ├── 0002_pending_document_deletes.py
 │   │       ├── 0003_article_chunks.py
-│   │       └── 0004_pending_chunk_uploads.py
+│   │       ├── 0004_pending_chunk_uploads.py
+│   │       └── 0005_article_chunk_parts.py
 │   └── app/
 │       ├── config.py               # AliasChoices(GEMINI_API_KEY, GOOGLE_API_KEY, API_KEY)
 │       ├── api/
@@ -338,7 +341,7 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 | :--- | :--- | :--- |
 | `GET /api/health` | Public | `database`, `store_configured` and `chat_ready`. Chat needs a key, a configured store and a synced article in that store. |
 | `GET /api/config/assistant` | Public | `model_name`, `max_tokens_per_chunk`, `max_overlap_tokens`, `starter_prompts`, `article_count` and `chat_ready`. The system prompt stays on the backend. |
-| `POST /api/chat` | Limits in section 5.3 | Accepts `message` and optional `history`. Returns `content_markdown` and up to three `citations` with `url`, `slug` and `title`. With `Accept: text/event-stream`, provisional `delta` events precede a final `done` result or an `error` event. |
+| `POST /api/chat` | Limits in section 5.3 | Accepts `message` and optional `history`. Returns `content_markdown` and up to three `citations` with `url`, `slug` and `title`. With `Accept: text/event-stream`, `status` reports `verifying`, then `verified` before any `delta`. A refusal arrives in `done` without deltas. Failures emit `error`. |
 | `GET /api/articles` | Public | Filters titles and sections by `q` and sync state by `status`. Returns article summaries with `chunk_count` and `chunks_verified`. |
 | `GET /api/articles/{slug}` | Public | Article details including `markdown_content`, `content_hash`, `chunk_count` and `source_url`. The response excludes `remote_file_id`. |
 | `GET /api/sync/runs` | Public | Up to 100 recent runs with status, counts and redacted logs, newest first. |
@@ -354,8 +357,8 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 
 The top bar's **Guide** opens the OptiBot guide center. It offers tours of the workspace, chat, Knowledge Base and Sync Logs. The browser saves completed tours in `localStorage` under `optibot.guide.v1`. [Tour definitions](frontend/src/components/guide/tours.ts)
 
-- **Chat** streams a draft and replaces it with the final answer. Select a citation to open the article in Knowledge Base.
-- **Knowledge Base** shows a verified count when the article is synced and its positive `chunk_count` equals the number of `article_chunks` rows. The list labels other counts as estimates. A filtered total is an estimate if it includes an unverified positive count.
+- **Chat** shows progress while Gemini generates a reply and the server checks its sources. The client receives the verified body line by line and saves only the final `done` result. Stop and connection errors discard the partial response. Select a citation to open the article in Knowledge Base.
+- **Knowledge Base** shows a verified count when the article is synced and all part numbers from 1 to `chunk_count` are present. The list labels other counts as estimates. A filtered total is an estimate if it includes an unverified positive count.
 - **Sync Logs** shows the selected run's counts and delta items. The copy button always links to the latest completed non-demo run. Older estimated counts retain their label.
 
 ### 7.1 Original visual design and wireframes

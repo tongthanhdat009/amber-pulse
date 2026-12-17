@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { runnerImport } from "vite";
+
+const path = fileURLToPath(new URL("../src/api/streamChat.ts", import.meta.url));
+const { module } = await runnerImport(path, { configFile: false });
+const { streamChat } = module;
+
+function event(kind, data) {
+  return `event: ${kind}\r\ndata: ${JSON.stringify(data)}\r\n\r\n`;
+}
+
+const verifying = event("status", { phase: "verifying" });
+const verified = event("status", { phase: "verified" });
+const draft = event("delta", { text: "Unverified claim" });
+const final = {
+  content_markdown: "Final answer",
+  citations: [{ slug: "display", title: "Display", url: "/display" }],
+};
+
+function serve(t, frames, { splitBytes = false } = {}) {
+  const bytes = new TextEncoder().encode(frames.join(""));
+  const body = new ReadableStream({
+    start(controller) {
+      // Split both an SSE frame and a UTF-8 character across network reads.
+      if (splitBytes) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+      } else {
+        controller.enqueue(bytes);
+      }
+      controller.close();
+    },
+  });
+  t.mock.method(
+    globalThis,
+    "fetch",
+    async () =>
+      new Response(body, { headers: { "Content-Type": "text/event-stream" } }),
+  );
+}
+
+test("only verified text reaches the preview and done supplies the saved answer", async (t) => {
+  serve(
+    t,
+    [
+      ": connected\n\n",
+      draft,
+      verifying,
+      draft,
+      verified,
+      event("delta", { text: "Xin " }),
+      event("delta", { text: "chào" }),
+      event("done", final),
+    ],
+    { splitBytes: true },
+  );
+  const previews = [];
+  const signal = new AbortController().signal;
+  const result = await streamChat("Hi", [], signal, (progress) =>
+    previews.push(progress),
+  );
+  assert.deepEqual(previews, [
+    { phase: "verifying" },
+    { phase: "verified", content: "Xin " },
+    { phase: "verified", content: "Xin chào" },
+  ]);
+  assert.deepEqual(result, final);
+});
+
+test("a retry after a dropped stream waits for done on a legacy server", async (t) => {
+  serve(t, [verified, event("delta", { text: "Partial answer" })]);
+  const previews = [];
+  const signal = new AbortController().signal;
+  await assert.rejects(
+    streamChat("Hi", [], signal, (progress) => previews.push(progress)),
+    Error,
+  );
+  assert.deepEqual(previews, [{ phase: "verified", content: "Partial answer" }]);
+
+  serve(t, [draft, event("done", final)]);
+  const retry = new AbortController().signal;
+  const result = await streamChat("Hi", [], retry, assert.fail);
+  assert.deepEqual(result, final);
+});
+
+test("an interrupted legacy reply never reaches the preview", async (t) => {
+  serve(t, [draft, event("error", { detail: "Failed" })]);
+  const previews = [];
+  const signal = new AbortController().signal;
+  await assert.rejects(
+    streamChat("Hi", [], signal, (progress) => previews.push(progress)),
+    Error,
+  );
+  assert.deepEqual(previews, []);
+});
+
+test("Stop discards queued events even in the same network read", async (t) => {
+  serve(t, [verifying, draft, verified, draft, event("done", final)]);
+  const controller = new AbortController();
+  const previews = [];
+  await assert.rejects(
+    streamChat("Hi", [], controller.signal, (progress) => {
+      previews.push(progress);
+      controller.abort();
+    }),
+    { name: "AbortError" },
+  );
+  assert.deepEqual(previews, [{ phase: "verifying" }]);
+});

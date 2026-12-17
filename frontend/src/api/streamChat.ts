@@ -2,6 +2,11 @@ import { z } from "zod";
 import { fetchApi, reply, type History } from "./index";
 
 const delta = z.object({ text: z.string() });
+const status = z.object({ phase: z.enum(["verifying", "verified"]) });
+
+export type ChatProgress =
+  | { phase: "verifying" }
+  | { phase: "verified"; content: string };
 
 function recentTurns(history: History, message: string) {
   const turns = history.slice(-6).map(({ role, content }) => ({
@@ -21,7 +26,7 @@ export async function streamChat(
   message: string,
   history: History,
   signal: AbortSignal,
-  onDelta: (text: string) => void,
+  onProgress: (progress: ChatProgress) => void,
 ) {
   const res = await fetchApi("chat", {
     method: "POST",
@@ -42,6 +47,8 @@ export async function streamChat(
   // Network chunks may split an event or even a UTF-8 character.
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";
+  // Older servers stream unverified drafts. Only their done event is safe to use.
+  let verifiedContent: string | undefined;
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -53,6 +60,7 @@ export async function streamChat(
       const frames = buffer.split(/\r?\n\r?\n/);
       buffer = frames.pop() ?? "";
       for (const frame of frames) {
+        signal.throwIfAborted();
         const lines = frame.split(/\r?\n/);
         const kind = lines
           .find((line) => line.startsWith("event:"))
@@ -63,7 +71,19 @@ export async function streamChat(
           .map((line) => line.slice(5).trimStart())
           .join("\n");
         if (!data) continue;
-        if (kind === "delta") onDelta(delta.parse(JSON.parse(data)).text);
+        if (kind === "status") {
+          const { phase } = status.parse(JSON.parse(data));
+          if (phase === "verifying") {
+            verifiedContent = undefined;
+            onProgress({ phase });
+          } else {
+            verifiedContent = "";
+          }
+        }
+        if (kind === "delta" && verifiedContent !== undefined) {
+          verifiedContent += delta.parse(JSON.parse(data)).text;
+          onProgress({ phase: "verified", content: verifiedContent });
+        }
         if (kind === "done") return reply.parse(JSON.parse(data));
         if (kind === "error")
           throw new Error("The answer was interrupted. Please try again.");
