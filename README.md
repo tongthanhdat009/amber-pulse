@@ -24,6 +24,6 @@ The worker splits Markdown into 400-word windows with 60 words of overlap to pre
 
 ## How do I add a YouTube video?
 
-[OptiBot queries File Search directly](docs/optibot-youtube.jpg). In the [AI Studio test](docs/ai-studio-youtube.jpg), I supplied the retrieved Markdown and URL manually as the result of the Playground's `searchOptiSignsDocs` call.
+[OptiBot](docs/optibot-youtube.jpg) queries Gemini File Search directly. In the AI Studio test below, the Playground called `searchOptiSignsDocs`. A Python script queried the same store, and browser automation submitted the four matching Markdown chunks as the function response. [Retrieval traces](docs/task-2-evidence.md)
 
-![OptiBot's answer with a citation to the OptiSigns YouTube guide](docs/optibot-youtube.jpg)
+![Google AI Studio answering the YouTube question in five steps and citing the OptiSigns guide](docs/ai-studio-youtube-file-search.jpg)
