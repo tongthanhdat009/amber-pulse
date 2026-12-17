@@ -97,6 +97,17 @@ def test_five_items_ignore_fenced_examples_and_citations(client, respx_mock, fen
     assert result["content_markdown"] == f"{text}\n\nArticle URL: {URL}"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "padding,newline", [("\u00a0", "\n"), ("\u202f", "\r\n"), ("", "\r")]
+)
+def test_unicode_list_spacing(client, respx_mock, stream, padding, newline):
+    content = newline.join(padding + marker + "Step" for marker in "•◦▪‣⁃•")
+    reply = chat(client, respx_mock, content, stream)
+    assert "Step" not in reply["content_markdown"]
+    assert reply["content_markdown"].endswith("Article URL: " + URL)
+
+
 @pytest.mark.parametrize(
     "content",
     [

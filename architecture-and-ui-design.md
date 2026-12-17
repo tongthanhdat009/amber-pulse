@@ -150,6 +150,10 @@ erDiagram
         varchar slug PK "Superseded Markdown file"
         varchar content_hash "SHA-256 before rename"
     }
+    pending_markdown_writes {
+        varchar slug PK "Planned Markdown filename"
+        char64 content_hash "Expected SHA-256 after replacement"
+    }
     articles ||--o{ sync_run_items : "tracked in"
     sync_runs ||--o{ sync_run_items : "contains"
 
@@ -220,6 +224,7 @@ erDiagram
 - Revision `0001` creates the four initial application tables. Revision `0002` tracks superseded Gemini documents and Markdown files.
 - Revision [0003](backend/alembic/versions/0003_article_chunks.py) adds `article_chunks`. Existing articles gain published document mappings on sync. Revision [0004](backend/alembic/versions/0004_pending_chunk_uploads.py) adds `pending_chunk_uploads` for uploads awaiting confirmation.
 - Revision [0005](backend/alembic/versions/0005_article_chunk_parts.py) identifies part 1 by `remote_file_id`. The next sync reads the other part numbers from Gemini metadata, including for unchanged articles.
+- Revision [0006](backend/alembic/versions/0006_pending_markdown_writes.py) records the slug and expected hash before `--prepare` replaces a Markdown file. The next prepare or sync checks interrupted writes against the files on disk. Only matching files qualify for cleanup after a rename.
 - Serialize startup migrations with the blocking `MIGRATION_LOCK_ID` lock (`RUN_MIGRATIONS=true` by default; tested on SQLite inside `pytest`).
 
 ### 4.3 Idempotent seeding (`backend/app/db/seed.py`)
@@ -293,7 +298,8 @@ Root `Dockerfile` guarantees both `docker run -e API_KEY=... <image>` and `docke
 │   │       ├── 0002_pending_document_deletes.py
 │   │       ├── 0003_article_chunks.py
 │   │       ├── 0004_pending_chunk_uploads.py
-│   │       └── 0005_article_chunk_parts.py
+│   │       ├── 0005_article_chunk_parts.py
+│   │       └── 0006_pending_markdown_writes.py
 │   └── app/
 │       ├── config.py               # AliasChoices(GEMINI_API_KEY, GOOGLE_API_KEY, API_KEY)
 │       ├── api/

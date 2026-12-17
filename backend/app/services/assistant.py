@@ -320,7 +320,9 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
 
 
 def exceeds_bullet_limit(content: str) -> bool:
-    markdown = re.sub(r"(?m)^([ \t>]*)•[^\S\r\n]*", r"\1- ", content)
+    # Count on a normalized copy, preserving Markdown indentation and code blocks.
+    markdown = re.sub(r"[^\S\n\t]", " ", "\n".join(content.splitlines()))
+    markdown = re.sub(r"(?m)^([ \t>]*)[•◦▪‣⁃][ \t]*", r"\1- ", markdown)
     tokens = MarkdownIt("commonmark", {"html": False}).parse(markdown)
     return sum(token.type == "list_item_open" for token in tokens) > 5
 
@@ -334,6 +336,7 @@ def finalize_answer(
     if not citations:
         return {"content_markdown": UNVERIFIED, "citations": []}
 
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
     content = CITATION.sub("", content)
     content = LINK_DEFINITION.sub("", content)
     content = MARKDOWN_LINK.sub(r"\1", content)

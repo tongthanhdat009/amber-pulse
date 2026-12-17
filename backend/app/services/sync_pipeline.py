@@ -2,6 +2,7 @@ import re
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
 
 import httpx
@@ -17,6 +18,7 @@ from app.db.models import (
     PendingChunkUpload,
     PendingDocumentDelete,
     PendingMarkdownDelete,
+    PendingMarkdownWrite,
     SyncRun,
     SyncRunItem,
     Trigger,
@@ -97,6 +99,28 @@ def publish_markdown(session: Session, doc: Document, directory: Path):
     staged = session.get(PendingMarkdownDelete, doc.slug)
     if staged:
         session.delete(staged)
+
+
+def recover_markdown_writes(session: Session, directory: Path):
+    # A process can exit between the atomic replace and the article commit.
+    writes = session.exec(select(PendingMarkdownWrite)).all()
+    for item in writes:
+        path = directory / f"{item.slug}.md"
+        try:
+            replaced = (
+                path.parent == directory
+                and S_ISREG(path.lstat().st_mode)
+                and sha256(path.read_bytes()).hexdigest() == item.content_hash
+            )
+        except FileNotFoundError:
+            replaced = False
+        if replaced:
+            session.merge(
+                PendingMarkdownDelete(slug=item.slug, content_hash=item.content_hash)
+            )
+        session.delete(item)
+    if writes:
+        session.commit()
 
 
 def cleanup_markdown(
@@ -368,6 +392,7 @@ def apply_delta(
     docs: list[Document],
     store: Store,
 ):
+    recover_markdown_writes(session, settings.articles)
     known_names = session.exec(
         select(Article.remote_file_id).where(
             Article.external_id > 0, Article.remote_file_id.is_not(None)
@@ -521,11 +546,18 @@ def prepare_article(session: Session, directory: Path, doc: Document, started_at
 
 def prepare(engine: Engine, settings: Settings):
     with lock(engine, settings, SYNC_LOCK_ID), Session(engine) as session:
+        recover_markdown_writes(session, settings.articles)
         started_at = now()
         docs = discover(session, settings)
         try:
             for doc in docs:
+                intent = PendingMarkdownWrite(
+                    slug=doc.slug, content_hash=doc.content_hash
+                )
+                session.add(intent)
+                session.commit()
                 prepare_article(session, settings.articles, doc, started_at)
+                session.delete(intent)
                 session.commit()
         finally:
             session.rollback()

@@ -70,6 +70,12 @@ class PendingMarkdownDelete(SQLModel, table=True):
     content_hash: str = Field(max_length=64)
 
 
+class PendingMarkdownWrite(SQLModel, table=True):
+    __tablename__ = "pending_markdown_writes"
+    slug: str = Field(primary_key=True)
+    content_hash: str = Field(max_length=64)
+
+
 class SyncRun(SQLModel, table=True):
     __tablename__ = "sync_runs"
     id: int | None = Field(default=None, primary_key=True)

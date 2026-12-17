@@ -2,11 +2,20 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from app.db.models import Article, ArticleChunk, AssistantConfig, SyncRun, SyncRunItem
+from app.db.models import (
+    Article,
+    ArticleChunk,
+    AssistantConfig,
+    PendingMarkdownDelete,
+    PendingMarkdownWrite,
+    SyncRun,
+    SyncRunItem,
+)
 from app.services.cleaner import clean
 from app.services.gemini_store import Store
 from app.services.sync_pipeline import apply_delta, prepare
 from google.genai import types
+from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 
@@ -319,3 +328,59 @@ def test_prepare_retires_completed_rename_even_if_next_write_fails(
     assert not (settings.articles / "1-guide.md").exists()
     assert (settings.articles / "1-renamed.md").is_file()
     assert not list(settings.articles.glob("*.tmp"))
+
+
+def test_prepare_locked_database_never_writes_untracked_file(
+    engine, settings, monkeypatch
+):
+    batches = iter([[guide(1)], [guide(1, title="Renamed")]])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
+    with engine.connect() as blocker:
+        blocker.exec_driver_sql("BEGIN IMMEDIATE")
+        with engine.connect() as worker:
+            worker.exec_driver_sql("PRAGMA busy_timeout=50")
+        with pytest.raises(OperationalError, match="database is locked"):
+            prepare(engine, settings)
+    assert not (settings.articles / "1-guide.md").exists()
+    prepare(engine, settings)
+    assert [p.name for p in settings.articles.glob("*.md")] == ["1-renamed.md"]
+
+
+@pytest.mark.parametrize("edited", [False, True])
+@pytest.mark.parametrize("resume", ["prepare", "sync"])
+def test_prepare_tracks_replace_before_db_commit(
+    engine, settings, monkeypatch, edited, resume
+):
+    batches = iter([[guide(1)], [guide(1, title="Renamed")]])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
+    replace = Path.replace
+
+    def interrupt(path, target):
+        replace(path, target)
+        raise RuntimeError("interrupted after replace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted after replace"):
+            prepare(engine, settings)
+    old = settings.articles / "1-guide.md"
+    assert old.read_bytes() == guide(1).markdown_content.encode()
+    if edited:
+        old.write_text("local edit")
+    if resume == "prepare":
+        prepare(engine, settings)
+    else:
+        store = Mock()
+        store.name = "fileSearchStores/test"
+        store.chunks.side_effect = lambda md: [md]
+        store.inventory.return_value = {}
+        store.upload.return_value = f"{store.name}/documents/renamed"
+        sync(engine, settings, next(batches), store)
+    with Session(engine) as db:
+        assert not db.exec(select(PendingMarkdownWrite)).all()
+        assert not db.exec(select(PendingMarkdownDelete)).all()
+    if edited:
+        assert old.read_text() == "local edit"
+    else:
+        assert not old.exists()
+    assert (settings.articles / "1-renamed.md").is_file()
