@@ -8,6 +8,7 @@ from app.config import ROOT, Settings
 from app.db.seed import initialize
 from app.db.session import database
 from app.services.chat_cache import ChatCache
+from app.services.gemini_store import ChatQuota
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -20,6 +21,7 @@ def create_app(settings: Settings) -> FastAPI:
             api.state.engine = engine
             api.state.limits = chat.Limits()
             api.state.chat_cache = ChatCache()
+            api.state.chat_quota = ChatQuota()
             yield
         finally:
             engine.dispose()

@@ -116,7 +116,7 @@ async def chat_stream(state, config, turns, key):
             return finalize_answer(session, config, content, sources, verdict)
 
     try:
-        with get_client(state.settings) as client:
+        with get_client(state.settings, state.chat_quota) as client:
             async with (
                 asyncio.timeout(CHAT_TIMEOUT),
                 client.aio as upstream,
@@ -199,7 +199,7 @@ def chat(request: Request, question: Question):
             response = JSONResponse(cached)
         else:
             try:
-                with get_client(state.settings) as client:
+                with get_client(state.settings, state.chat_quota) as client:
                     result = answer(client, session, config, question.message, history)
             except CHAT_ERRORS as exc:
                 report_failure(exc)

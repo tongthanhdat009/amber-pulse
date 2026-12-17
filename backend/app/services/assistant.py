@@ -294,7 +294,7 @@ def classification_options(config: AssistantConfig, content: str, sources: Sourc
             "response_mime_type": "text/x.enum",
             "response_schema": {"type": "STRING", "enum": [*CONVERSATIONAL, "BLOCK"]},
             "thinking_config": {"thinking_level": "MINIMAL"},
-            "http_options": {"timeout": 6_000},
+            "http_options": {"timeout": 10_000},
         },
     }
 

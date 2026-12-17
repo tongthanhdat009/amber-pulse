@@ -98,7 +98,7 @@ def test_chat_limit_and_trigger(settings, monkeypatch):
         "app.api.routes.chat.answer",
         lambda *a: {"content_markdown": "ok", "citations": []},
     )
-    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s: Session())
+    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s, quota: Session())
     monkeypatch.setattr("app.services.sync_pipeline.get_client", lambda s: Session())
     monkeypatch.setattr(
         "app.services.sync_pipeline.scrape",
@@ -341,7 +341,7 @@ def test_private_chat_replay(chat_browser, monkeypatch):
         return result
 
     monkeypatch.setattr("app.api.routes.chat.answer", reply)
-    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s: Session())
+    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s, quota: Session())
     payload = {"message": "How?"}
     first = chat_browser.post("/api/chat", json=payload)
     assert first.json() == result

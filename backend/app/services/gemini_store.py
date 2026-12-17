@@ -1,7 +1,11 @@
+import asyncio
+import logging
 import re
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 
 from google import genai
 from google.genai import errors, types
@@ -11,16 +15,55 @@ from app.db.models import AssistantConfig
 from app.services.cleaner import Document, valid_url
 
 STORE_LABEL = "optibot-kb-store"
+logger = logging.getLogger("uvicorn.error.optibot")
 
 
-def get_client(settings: Settings):
+class ChatQuota:
+    """Meter individual Gemini HTTP requests across the two chat transports."""
+
+    def __init__(self, rpm: int = 15):
+        self._starts = deque(maxlen=rpm)
+        self._lock = Lock()
+        self._queue = asyncio.Lock()
+
+    def _delay(self) -> float:
+        with self._lock:
+            now = monotonic()
+            if len(self._starts) == self._starts.maxlen:
+                remaining = self._starts[0] + 60.5 - now
+                if remaining > 0:
+                    return remaining
+            self._starts.append(now)
+        logger.info("Gemini chat request")
+        return 0
+
+    def before_send(self, request):
+        deadline = monotonic() + 30
+        while delay := self._delay():
+            if monotonic() + delay > deadline:
+                raise TimeoutError("Gemini quota wait exceeded")
+            time.sleep(delay)
+
+    async def before_send_async(self, request):
+        async with self._queue:
+            while delay := self._delay():
+                await asyncio.sleep(delay)
+
+
+def get_client(settings: Settings, quota: ChatQuota | None = None):
     if not settings.api_key:
         raise ValueError("Gemini key required")
+    options = types.HttpOptions(
+        timeout=75000, retry_options=types.HttpRetryOptions(attempts=1)
+    )
+    if quota is not None:
+        options.client_args = {"event_hooks": {"request": [quota.before_send]}}
+        options.async_client_args = {
+            "event_hooks": {"request": [quota.before_send_async]}
+        }
     client = genai.Client(
         api_key=settings.api_key.get_secret_value(),
-        http_options=types.HttpOptions(
-            timeout=75000, retry_options=types.HttpRetryOptions(attempts=1)
-        ),
+        http_options=options,
     )
     # In google-genai 2.34, Interactions counts attempts=1 as one extra retry.
     # Both transports have their own retry policy and create() has no override.
