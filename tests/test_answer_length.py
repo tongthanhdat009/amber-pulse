@@ -108,6 +108,16 @@ def test_five_items_ignore_fenced_examples_and_citations(client, respx_mock, fen
 
 
 @pytest.mark.parametrize("stream", [False, True])
+def test_url_only_bullets_do_not_replace_a_verified_answer(client, respx_mock, stream):
+    text = (
+        FIVE_ITEMS
+        + "\n\nArticle URLs:\n*   https://example.org/1\n*   https://example.org/2"
+    )
+    result = chat(client, respx_mock, text, stream)
+    assert result["content_markdown"] == f"{FIVE_ITEMS}\n\nArticle URL: {URL}"
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prefix", ["+ ", "6. ", "▪ ", "•\u00a0", "> 1) ", "● "])
 def test_citation_prefix_does_not_count_as_sixth_item(
     client, respx_mock, stream, prefix

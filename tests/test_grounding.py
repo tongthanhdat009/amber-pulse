@@ -1,5 +1,6 @@
 import json
 
+import httpx
 import pytest
 from app.api.main import create_app
 from app.db.models import Article, ArticleChunk
@@ -55,6 +56,110 @@ def client(settings):
                 session.add(ArticleChunk(name=name, article_id=row.id, part=part))
             session.commit()
         yield client
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status", [429, 503])
+def test_chat_limits_provider_attempts(client, respx_mock, stream, status):
+    upstream = respx_mock.post(url__regex=r".*/interactions.*").respond(
+        status, json={"error": {"message": "busy", "code": status}}
+    )
+    if status == 503:
+        method = "streamGenerateContent" if stream else "generateContent"
+        fallback = respx_mock.post(url__regex=rf".*:{method}.*").respond(
+            503, json={"error": {"message": "busy", "code": 503}}
+        )
+
+    headers = {"Accept": "text/event-stream"} if stream else {}
+    response = client.post("/api/chat", json={"message": "How?"}, headers=headers)
+    if stream:
+        assert "event: error" in response.text
+    else:
+        assert response.status_code == 502
+    assert upstream.call_count == 1
+    assert upstream.calls.last.request.extensions["timeout"]["read"] <= 14
+    if status == 429:
+        assert len(respx_mock.calls) == 1
+    else:
+        assert fallback.call_count == 1
+        assert fallback.calls.last.request.extensions["timeout"]["read"] == 12
+
+
+def test_incomplete_interaction_never_resends_input(client, respx_mock):
+    upstream = respx_mock.post(url__regex=r".*/interactions.*")
+    upstream.side_effect = [
+        httpx.Response(
+            200,
+            json={
+                "id": "first",
+                "status": "requires_continuation",
+                "continuation_token": "dG9rX3Jhd18x",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [{"type": "text", "text": "draft"}],
+                    }
+                ],
+            },
+        ),
+        httpx.Response(503, json={"error": {"code": "service_unavailable"}}),
+    ]
+    response = client.post("/api/chat", json={"message": "How?"})
+    assert response.status_code == 502
+    assert "draft" not in response.text
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("status,started", [(429, False), (503, True), (503, False)])
+def test_errors_inside_successful_http_stream(
+    client, respx_mock, status, started, caplog
+):
+    events = []
+    if started:
+        events.extend(
+            [
+                {
+                    "event_type": "step.start",
+                    "index": 0,
+                    "step": {"type": "model_output"},
+                },
+                {
+                    "event_type": "step.delta",
+                    "index": 0,
+                    "delta": {"type": "text", "text": "draft"},
+                },
+            ]
+        )
+    events.append(
+        {"event_type": "error", "error": {"code": str(status), "message": "private"}}
+    )
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        headers={"Content-Type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+    should_fallback = status == 503 and not started
+    if should_fallback:
+        candidate = {
+            "content": {"role": "model", "parts": [{"text": "Open Settings."}]},
+            "finishReason": "STOP",
+            "groundingMetadata": {"groundingChunks": [GUIDE_CHUNK]},
+        }
+        respx_mock.post(url__regex=r".*:streamGenerateContent.*").respond(
+            headers={"Content-Type": "text/event-stream"},
+            text="data: " + json.dumps({"candidates": [candidate]}) + "\n\n",
+        )
+    response = client.post(
+        "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
+    )
+    assert "draft" not in response.text
+    assert "private" not in response.text + caplog.text
+    if should_fallback:
+        assert "event: done" in response.text and URL in response.text
+        assert len(respx_mock.calls) == 2
+    else:
+        assert "event: error" in response.text
+        assert f"status={status}" in caplog.text
+        assert len(respx_mock.calls) == 1
 
 
 def uncited_reply(client, respx_mock, message, text, verdict, stream):
@@ -115,6 +220,7 @@ def test_conversation_keeps_gemini_wording(
 ):
     reply = uncited_reply(client, respx_mock, message, text, verdict, stream)
     assert reply == {"content_markdown": text, "citations": []}
+    assert respx_mock.calls.last.request.extensions["timeout"]["read"] == 6
     check = json.loads(respx_mock.calls.last.request.content)
     assert "tools" not in check
     assert json.loads(check["contents"][0]["parts"][0]["text"]) == text
