@@ -16,7 +16,12 @@ from app.db.session import database
 from app.services.cleaner import valid_url
 from app.services.gemini_store import get_client
 
-CITATION = re.compile(r"(?im)^[ \t>*•-]*Article URL:.*$")
+BULLET_SYMBOLS = "•◦▪▫‣⁃●○◉■□◆◇∙‧·–—►‒▸▶➤✓✔"
+MARKDOWN_MARKER = r"(?:[-+*]|\d{1,9}[.)])"
+CITATION = re.compile(
+    rf"(?im)^(?:[^\S\n]|[>{BULLET_SYMBOLS}]|{MARKDOWN_MARKER})*Article[^\S\n]+URL[^\S\n]*:.*$"
+)
+PLAIN_LIST_ITEM = re.compile(rf"^\s*(?:[{BULLET_SYMBOLS}]|{MARKDOWN_MARKER}\s)")
 ARTICLE_LINK = re.compile(r"""(?i)(?:https?://|www\.)[^\s)<>"'\]*]+""")
 LINK_DEFINITION = re.compile(r"(?m)^[ \t>]*\[[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?.*$")
 MARKDOWN_LINK = re.compile(r"!?\[([^\]\n]*)\](?:\([^)\n]*\)|\[[^\]\n]*\])")
@@ -320,11 +325,22 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
 
 
 def exceeds_bullet_limit(content: str) -> bool:
-    # Count on a normalized copy, preserving Markdown indentation and code blocks.
-    markdown = re.sub(r"[^\S\n\t]", " ", "\n".join(content.splitlines()))
-    markdown = re.sub(r"(?m)^([ \t>]*)[•◦▪‣⁃][ \t]*", r"\1- ", markdown)
-    tokens = MarkdownIt("commonmark", {"html": False}).parse(markdown)
-    return sum(token.type == "list_item_open" for token in tokens) > 5
+    # Parse the original indentation so normalization cannot create a code fence.
+    tokens = MarkdownIt("commonmark", {"html": False}).parse(content)
+    items = 0
+    list_lines = set()
+    for token in tokens:
+        if token.type == "list_item_open":
+            items += 1
+            list_lines.add(token.map[0])
+        elif token.type == "inline" and token.map:
+            # Gemini also emits literal bullets. Skip already counted Markdown items.
+            for line, text in enumerate(token.content.splitlines(), token.map[0]):
+                if line not in list_lines and PLAIN_LIST_ITEM.match(text):
+                    items += 1
+        if items > 5:
+            return True
+    return False
 
 
 def finalize_answer(

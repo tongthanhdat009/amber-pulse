@@ -98,6 +98,31 @@ def test_five_items_ignore_fenced_examples_and_citations(client, respx_mock, fen
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("prefix", ["+ ", "6. ", "▪ ", "•\u00a0", "> 1) ", "● "])
+def test_citation_prefix_does_not_count_as_sixth_item(
+    client, respx_mock, stream, prefix
+):
+    content = FIVE_ITEMS + f"\n{prefix}Article URL: https://example.org/fake"
+    reply = chat(client, respx_mock, content, stream)
+    assert reply["content_markdown"] == f"{FIVE_ITEMS}\n\nArticle URL: {URL}"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "● Publish\n" * 6,
+        "Intro\n\u00a0~~~\n" + "- Publish\n" * 6,
+        "Intro\n\u00a0~~~\n" + "• Publish\n" * 6,
+    ],
+)
+def test_visible_sixth_bullet_is_never_sent(client, respx_mock, stream, content):
+    reply = chat(client, respx_mock, content, stream)
+    assert "Publish" not in reply["content_markdown"]
+    assert reply["content_markdown"].endswith("Article URL: " + URL)
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "padding,newline", [("\u00a0", "\n"), ("\u202f", "\r\n"), ("", "\r")]
 )
