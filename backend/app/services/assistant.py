@@ -46,31 +46,44 @@ class Source:
         if any(fields.get(key, value) != value for key, value in expected.items()):
             return False
 
-        names = {row.remote_file_id, row.name}
-        if self.document and self.document not in names:
-            return False
-        if self.filename and self.filename.startswith("fileSearchStores/"):
-            return self.filename in names
-        if not self.document and not fields.get("content_hash"):
+        document = self.document
+        filename = self.filename
+        if filename and filename.startswith("fileSearchStores/"):
+            if document and document != filename:
+                return False
+            document, filename = filename, None
+        if document:
+            if document != (row.name or row.remote_file_id):
+                return False
+        elif not fields.get("content_hash"):
             return False
 
         display_name = f"{row.slug}.md"
         if row.name and row.chunk_count > 1:
-            part = fields.get("part", "")
             window = f"{config.max_tokens_per_chunk}:{config.max_overlap_tokens}"
-            if not re.fullmatch(r"[1-9][0-9]{0,8}", part):
+            if fields.get("window", window if document else None) != window:
                 return False
-            if int(part) > row.chunk_count or fields.get("window") != window:
+            if document and "part" not in fields and not filename:
+                return True
+            part = fields.get("part") or ""
+            if (
+                not re.fullmatch(r"[1-9][0-9]{0,8}", part)
+                or int(part) > row.chunk_count
+            ):
+                return False
+            if (part == "1") != (row.name == row.remote_file_id):
                 return False
             display_name = f"{row.slug}.part-{int(part):04d}.md"
         elif "part" in fields or "window" in fields:
             return False
-        return not self.filename or self.filename == display_name
+        return not filename or filename == display_name
 
 
-def supported_chunks(frames: list[GroundingMetadata]) -> list[GroundingChunk]:
+def supported_chunks(
+    frames: list[GroundingMetadata], unattributed: bool
+) -> list[GroundingChunk]:
     retrieved = [chunk for frame in frames for chunk in frame.grounding_chunks or []]
-    if all(frame.grounding_supports is None for frame in frames):
+    if unattributed:
         return retrieved
 
     selected = []
@@ -91,11 +104,15 @@ def supported_chunks(frames: list[GroundingMetadata]) -> list[GroundingChunk]:
 class Sources:
     references: list[Source] = field(default_factory=list)
     search_completed: bool = False
+    unattributed: bool = False
 
     def generated_text(self, response) -> str:
         if not response.candidates:
             raise ValueError("No candidate")
-        metadata = response.candidates[0].grounding_metadata
+        candidate = response.candidates[0]
+        if candidate.finish_reason != "STOP":
+            raise ValueError("Incomplete Gemini response")
+        metadata = candidate.grounding_metadata
         self.grounding([metadata] if metadata else [])
         return response.text or ""
 
@@ -112,7 +129,8 @@ class Sources:
 
     def grounding(self, frames: list[GroundingMetadata]):
         self.references.clear()
-        for chunk in supported_chunks(frames):
+        self.unattributed = all(frame.grounding_supports is None for frame in frames)
+        for chunk in supported_chunks(frames, self.unattributed):
             context = chunk.retrieved_context
             if context:
                 fields = {
@@ -189,6 +207,8 @@ def answer(
         if not can_retry(exc):
             raise
     else:
+        if reply.status != "completed":
+            raise ValueError("Incomplete Gemini response")
         texts = []
         for step in reply.steps or []:
             if step.type == "file_search_result":
@@ -298,6 +318,8 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
             "slug": row.slug,
             "title": row.title,
         }
+    if sources.unattributed and len(citations) > 1:
+        return []
     return list(citations.values())[:3]
 
 

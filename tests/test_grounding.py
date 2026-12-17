@@ -61,6 +61,9 @@ def client(settings):
     [
         None,
         {"file_name": STORE + "/documents/not-published", "custom_metadata": METADATA},
+        {"file_name": DOCUMENT, "custom_metadata": {**METADATA, "part": "3"}},
+        {"file_name": DOCUMENT, "custom_metadata": {**METADATA, "window": "111:20"}},
+        {"file_name": DOCUMENT, "custom_metadata": {**METADATA, "part": "1"}},
         {"file_name": "123-guide.part-0002.md"},
         {"custom_metadata": {"source_url": URL}},
         {"custom_metadata": {**METADATA, "content_hash": "b" * 64}},
@@ -135,7 +138,8 @@ def test_stream_hides_links_until_validated(client, respx_mock, reference):
     assert data[-1]["content_markdown"] == "Open Settings.\n\nArticle URL: " + URL
 
 
-def test_search_without_annotations_rechecks_grounding(client, respx_mock):
+@pytest.mark.parametrize("finish", ["STOP", "MAX_TOKENS"])
+def test_search_without_annotations_rechecks_grounding(client, respx_mock, finish):
     events = [
         {
             "event_type": "step.start",
@@ -155,6 +159,7 @@ def test_search_without_annotations_rechecks_grounding(client, respx_mock):
         text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
     )
     candidate = {
+        "finishReason": finish,
         "content": {
             "role": "model",
             "parts": [
@@ -170,17 +175,21 @@ def test_search_without_annotations_rechecks_grounding(client, respx_mock):
         "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
     )
     assert "/bad" not in stream.text
+    if finish != "STOP":
+        assert "event: error" in stream.text
+        assert "event: done" not in stream.text
+        return
     final = json.loads(stream.text.split("event: done\ndata: ")[1])
     assert final["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
 
 
-def fallback_reply(client, respx_mock, *metadata):
+def fallback_reply(client, respx_mock, *metadata, finish="STOP"):
     respx_mock.post(url__regex=r".*/interactions.*").respond(
         503, json={"error": {"message": "busy", "code": "service_unavailable"}}
     )
     candidates = [{"groundingMetadata": item} for item in metadata]
     candidates[0]["content"] = {"role": "model", "parts": [{"text": "Use Settings."}]}
-    candidates[-1]["finishReason"] = "STOP"
+    candidates[-1]["finishReason"] = finish
     if len(candidates) == 1:
         respx_mock.post(url__regex=r".*:generateContent.*").respond(
             json={"candidates": candidates}
@@ -200,7 +209,7 @@ def fallback_reply(client, respx_mock, *metadata):
     return json.loads(stream.text.split("event: done\ndata: ")[1])
 
 
-@pytest.mark.parametrize("mode", ["json", "stream", "split"])
+@pytest.mark.parametrize("mode", ["json", "stream", "split", "unattributed"])
 def test_fallback_cites_only_supported_fourth_article(client, respx_mock, mode):
     chunks = []
     with Session(client.app.state.engine) as session:
@@ -228,8 +237,13 @@ def test_fallback_cites_only_supported_fourth_article(client, respx_mock, mode):
         "json": [retrieved | supported],
         "stream": [retrieved, retrieved | supported],
         "split": [retrieved, supported],
+        "unattributed": [retrieved],
     }
     result = fallback_reply(client, respx_mock, *frames[mode])
+    if mode == "unattributed":
+        assert result["citations"] == []
+        assert "Article URL:" not in result["content_markdown"]
+        return
     assert result["citations"] == [{"url": URL, "title": "Guide", "slug": "123-guide"}]
     assert result["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
 
@@ -243,3 +257,33 @@ def test_fallback_rejects_invalid_supports(client, respx_mock, indices):
     result = fallback_reply(client, respx_mock, metadata)
     assert result["citations"] == []
     assert URL not in result["content_markdown"]
+
+
+def test_fallback_accepts_published_document_id_alone(client, respx_mock):
+    context = {"retrievedContext": {"documentName": DOCUMENT}}
+    result = fallback_reply(client, respx_mock, {"groundingChunks": [context]})
+    assert result["citations"] == [{"url": URL, "title": "Guide", "slug": "123-guide"}]
+
+
+def test_fallback_does_not_publish_truncated_answer(client, respx_mock):
+    metadata = {"groundingChunks": [GUIDE_CHUNK]}
+    reply = fallback_reply(client, respx_mock, metadata, finish="MAX_TOKENS")
+    assert "detail" in reply and "content_markdown" not in reply
+
+
+def test_interrupted_interaction_is_retryable(client, respx_mock):
+    part = {
+        "type": "text",
+        "text": "Use Setti",
+        "annotations": [{"type": "file_citation", "file_name": DOCUMENT}],
+    }
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        json={
+            "id": "partial",
+            "status": "in_progress",
+            "steps": [{"type": "model_output", "content": [part]}],
+        }
+    )
+    result = client.post("/api/chat", json={"message": "How?"})
+    assert result.status_code == 502
+    assert "Use Setti" not in result.text

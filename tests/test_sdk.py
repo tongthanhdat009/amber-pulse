@@ -131,6 +131,7 @@ def test_busy_interactions_preserves_file_search(settings, engine, respx_mock):
             "candidates": [
                 {
                     "content": {"role": "model", "parts": [{"text": "See the guide."}]},
+                    "finishReason": "STOP",
                     "groundingMetadata": {
                         "groundingChunks": [
                             {

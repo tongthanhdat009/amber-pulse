@@ -149,6 +149,7 @@ def test_store_and_citations(engine, tmp_path):
         part = SimpleNamespace(
             type="text", text="Answer\nArticle URL: https://evil.com", annotations=[ref]
         )
+        client.interactions.create.return_value.status = "completed"
         client.interactions.create.return_value.steps = [
             SimpleNamespace(type="model_output", content=[part])
         ]
