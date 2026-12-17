@@ -101,20 +101,25 @@ def publish_markdown(session: Session, doc: Document, directory: Path):
         session.delete(staged)
 
 
+def matches_markdown(
+    directory: Path, item: PendingMarkdownWrite | PendingMarkdownDelete
+):
+    path = directory / f"{item.slug}.md"
+    try:
+        return (
+            path.parent == directory
+            and S_ISREG(path.lstat().st_mode)
+            and sha256(path.read_bytes()).hexdigest() == item.content_hash
+        )
+    except FileNotFoundError:
+        return False
+
+
 def recover_markdown_writes(session: Session, directory: Path):
     # A process can exit between the atomic replace and the article commit.
     writes = session.exec(select(PendingMarkdownWrite)).all()
     for item in writes:
-        path = directory / f"{item.slug}.md"
-        try:
-            replaced = (
-                path.parent == directory
-                and S_ISREG(path.lstat().st_mode)
-                and sha256(path.read_bytes()).hexdigest() == item.content_hash
-            )
-        except FileNotFoundError:
-            replaced = False
-        if replaced:
+        if matches_markdown(directory, item):
             session.merge(
                 PendingMarkdownDelete(slug=item.slug, content_hash=item.content_hash)
             )
@@ -136,14 +141,11 @@ def cleanup_markdown(
         )
         if published_hash is not None and published_hash != item.content_hash:
             continue
-        if path.parent != directory or published_hash is not None:
+        if published_hash is not None:
             session.delete(item)
             continue
         try:
-            if (
-                not path.is_symlink()
-                and sha256(path.read_bytes()).hexdigest() == item.content_hash
-            ):
+            if matches_markdown(directory, item):
                 path.unlink()
         except FileNotFoundError:
             pass
@@ -536,6 +538,13 @@ def prepare_article(session: Session, directory: Path, doc: Document, started_at
         session.merge(
             PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
         )
+        if row.slug != doc.slug:
+            # A prior draft may have overwritten the still-published filename.
+            draft = session.get(PendingMarkdownDelete, row.slug)
+            if draft:
+                if matches_markdown(directory, draft):
+                    Document.model_validate(row, from_attributes=True).write(directory)
+                session.delete(draft)
         return
     publish_markdown(session, doc, directory)
     if not row:

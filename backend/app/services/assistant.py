@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from google.genai._interactions import APIStatusError, APITimeoutError
 from google.genai.types import GroundingChunk, GroundingMetadata
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from sqlmodel import Session, select
 
 from app.config import Settings
@@ -19,7 +20,8 @@ from app.services.gemini_store import get_client
 BULLET_SYMBOLS = "•◦▪▫‣⁃●○◉■□◆◇∙‧·–—►‒▸▶➤✓✔"
 MARKDOWN_MARKER = r"(?:[-+*]|\d{1,9}[.)])"
 CITATION = re.compile(
-    rf"(?im)^(?:[^\S\n]|[>{BULLET_SYMBOLS}]|{MARKDOWN_MARKER})*Article[^\S\n]+URL[^\S\n]*:.*$"
+    rf"(?im)^(?:[^\S\n]|[>_~{BULLET_SYMBOLS}]|{MARKDOWN_MARKER})*"
+    r"Article[*_~]*[^\S\n]+[*_~]*URL[*_~]*[^\S\n]*:.*$"
 )
 PLAIN_LIST_ITEM = re.compile(rf"^\s*(?:[{BULLET_SYMBOLS}]|{MARKDOWN_MARKER}\s)")
 ARTICLE_LINK = re.compile(r"""(?i)(?:https?://|www\.)[^\s)<>"'\]*]+""")
@@ -324,9 +326,23 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
     return list(citations.values())[:3]
 
 
+def inline_text(token: Token) -> str:
+    # The parser decodes entities and splits emphasis into separate tokens.
+    parts = []
+    for child in token.children or []:
+        if child.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif child.type == "text":
+            parts.append(child.content)
+        elif child.type == "code_inline":
+            parts.append("inline code")
+    return "".join(parts)
+
+
 def exceeds_bullet_limit(content: str) -> bool:
     # Parse the original indentation so normalization cannot create a code fence.
-    tokens = MarkdownIt("commonmark", {"html": False}).parse(content)
+    markdown = MarkdownIt("commonmark", {"html": False}).enable("strikethrough")
+    tokens = markdown.parse(content)
     items = 0
     list_lines = set()
     for token in tokens:
@@ -335,7 +351,7 @@ def exceeds_bullet_limit(content: str) -> bool:
             list_lines.add(token.map[0])
         elif token.type == "inline" and token.map:
             # Gemini also emits literal bullets. Skip already counted Markdown items.
-            for line, text in enumerate(token.content.splitlines(), token.map[0]):
+            for line, text in enumerate(inline_text(token).splitlines(), token.map[0]):
                 if line not in list_lines and PLAIN_LIST_ITEM.match(text):
                     items += 1
         if items > 5:
@@ -353,9 +369,9 @@ def finalize_answer(
         return {"content_markdown": UNVERIFIED, "citations": []}
 
     content = content.replace("\r\n", "\n").replace("\r", "\n")
-    content = CITATION.sub("", content)
     content = LINK_DEFINITION.sub("", content)
     content = MARKDOWN_LINK.sub(r"\1", content)
+    content = CITATION.sub("", content)
     content = ARTICLE_LINK.sub("", content).strip()
     if exceeds_bullet_limit(content):
         content = "See the linked OptiSigns documentation for full details."

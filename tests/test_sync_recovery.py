@@ -348,9 +348,22 @@ def test_prepare_locked_database_never_writes_untracked_file(
 
 @pytest.mark.parametrize("edited", [False, True])
 @pytest.mark.parametrize("resume", ["prepare", "sync"])
+@pytest.mark.parametrize("published", [False, True])
 def test_prepare_tracks_replace_before_db_commit(
-    engine, settings, monkeypatch, edited, resume
+    engine, settings, monkeypatch, edited, resume, published
 ):
+    original = guide(1, "Published version")
+    if published:
+        original.write(settings.articles)
+        with Session(engine) as db:
+            db.add(
+                Article(
+                    **original.model_dump(),
+                    remote_file_id="remote",
+                    sync_status="synced",
+                )
+            )
+            db.commit()
     batches = iter([[guide(1)], [guide(1, title="Renamed")]])
     monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
     replace = Path.replace
@@ -378,9 +391,12 @@ def test_prepare_tracks_replace_before_db_commit(
         sync(engine, settings, next(batches), store)
     with Session(engine) as db:
         assert not db.exec(select(PendingMarkdownWrite)).all()
-        assert not db.exec(select(PendingMarkdownDelete)).all()
+        staged = db.exec(select(PendingMarkdownDelete.slug)).all()
+        assert staged == (["1-renamed"] if published and resume == "prepare" else [])
     if edited:
         assert old.read_text() == "local edit"
+    elif published and resume == "prepare":
+        assert old.read_bytes() == original.markdown_content.encode()
     else:
         assert not old.exists()
     assert (settings.articles / "1-renamed.md").is_file()

@@ -109,9 +109,26 @@ def test_citation_prefix_does_not_count_as_sixth_item(
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
+    "label",
+    [
+        "**Article URL**: https://example.org",
+        "__Article URL:__ https://example.org",
+        "[Article URL:](https://example.org)",
+    ],
+)
+def test_formatted_citation_keeps_five_steps(client, respx_mock, stream, label):
+    reply = chat(client, respx_mock, FIVE_ITEMS + "\n6. " + label, stream)
+    assert reply["content_markdown"] == f"{FIVE_ITEMS}\n\nArticle URL: {URL}"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
     "content",
     [
         "● Publish\n" * 6,
+        "&bull; Publish  \n" * 6,
+        "&#8226; Publish  \n" * 6,
+        "**•** Publish  \n" * 6,
         "Intro\n\u00a0~~~\n" + "- Publish\n" * 6,
         "Intro\n\u00a0~~~\n" + "• Publish\n" * 6,
     ],
