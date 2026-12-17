@@ -1,4 +1,7 @@
+import asyncio
 import json
+import logging
+import secrets
 from collections import deque
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -8,7 +11,7 @@ from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from google.genai._interactions import APIError as InteractionError
 from google.genai.errors import APIError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -28,6 +31,9 @@ from app.services.assistant import (
 from app.services.gemini_store import get_client
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+CHAT_TIMEOUT = 30
+CLIENT_COOKIE = "__Host-optibot"
 
 
 class Turn(BaseModel):
@@ -92,8 +98,16 @@ def event(kind: str, data: dict) -> str:
     return f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def chat_stream(state, config, turns):
-    yield ": connected\n\n"
+def report_failure(exc):
+    code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    logger.warning(
+        "Chat failed: %s status=%s",
+        type(exc).__name__,
+        code if isinstance(code, int) else "-",
+    )
+
+
+async def chat_stream(state, config, turns, key):
     sources = Sources()
     parts = []
 
@@ -104,6 +118,7 @@ async def chat_stream(state, config, turns):
     try:
         with get_client(state.settings) as client:
             async with (
+                asyncio.timeout(CHAT_TIMEOUT),
                 client.aio as upstream,
                 aclosing(stream_text(upstream, config, turns, sources)) as stream,
             ):
@@ -126,15 +141,33 @@ async def chat_stream(state, config, turns):
                     else None
                 )
         result = await run_in_threadpool(finish, content, verdict)
-    except CHAT_ERRORS:
+    except CHAT_ERRORS as exc:
+        report_failure(exc)
         yield event("error", {"detail": ERROR_MESSAGE})
         return
+    state.chat_cache.put(key, result)
+    for frame in answer_events(result):
+        yield frame
+
+
+def answer_events(result):
     if result["citations"]:
         yield event("status", {"phase": "verified"})
         body = result["content_markdown"].partition("\n\nArticle URL: ")[0]
         for line in body.splitlines(keepends=True):
             yield event("delta", {"text": line})
     yield event("done", result)
+
+
+async def stream_response(state, config, turns, key, cached):
+    yield ": connected\n\n"
+    if cached is not None:
+        for frame in answer_events(cached):
+            yield frame
+        return
+    async with aclosing(chat_stream(state, config, turns, key)) as stream:
+        async for frame in stream:
+            yield frame
 
 
 @router.post("/chat")
@@ -151,19 +184,33 @@ def chat(request: Request, question: Question):
         )
         state.limits.check(ip or request.client.host)
         history = [turn.model_dump() for turn in question.history]
+        turns = [*history, {"role": "user", "content": question.message}]
+        cookie = request.cookies.get(CLIENT_COOKIE)
+        client_id = cookie or secrets.token_urlsafe(32)
+        key = state.chat_cache.key(session, config, turns, client_id)
+        cached = state.chat_cache.get(key)
         if "text/event-stream" in request.headers.get("accept", "").lower():
-            turns = [*history, {"role": "user", "content": question.message}]
-            return StreamingResponse(
-                chat_stream(state, config, turns),
+            response = StreamingResponse(
+                stream_response(state, config, turns, key, cached),
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-store, no-transform",
-                    "X-Accel-Buffering": "no",
-                    "Vary": "Accept",
-                },
+                headers={"X-Accel-Buffering": "no"},
             )
-        try:
-            with get_client(state.settings) as client:
-                return answer(client, session, config, question.message, history)
-        except CHAT_ERRORS:
-            raise HTTPException(502, ERROR_MESSAGE) from None
+        elif cached is not None:
+            response = JSONResponse(cached)
+        else:
+            try:
+                with get_client(state.settings) as client:
+                    result = answer(client, session, config, question.message, history)
+            except CHAT_ERRORS as exc:
+                report_failure(exc)
+                raise HTTPException(502, ERROR_MESSAGE) from None
+            state.chat_cache.put(key, result)
+            response = JSONResponse(result)
+    response.headers["Cache-Control"] = "no-store, no-transform"
+    response.headers["Vary"] = "Accept"
+    response.headers["X-Chat-Cache"] = "hit" if cached is not None else "miss"
+    if not cookie:
+        response.set_cookie(
+            CLIENT_COOKIE, client_id, secure=True, httponly=True, samesite="strict"
+        )
+    return response

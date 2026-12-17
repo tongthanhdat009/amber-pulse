@@ -7,6 +7,7 @@ from app.api.routes import articles, chat, health, sync
 from app.config import ROOT, Settings
 from app.db.seed import initialize
 from app.db.session import database
+from app.services.chat_cache import ChatCache
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -18,6 +19,7 @@ def create_app(settings: Settings) -> FastAPI:
             api.state.settings = settings
             api.state.engine = engine
             api.state.limits = chat.Limits()
+            api.state.chat_cache = ChatCache()
             yield
         finally:
             engine.dispose()

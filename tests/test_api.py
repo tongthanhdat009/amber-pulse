@@ -1,3 +1,4 @@
+import asyncio
 import json
 
 import pytest
@@ -301,3 +302,84 @@ def test_streaming_chat(settings, respx_mock):
         interrupted = send(c, events[:-1])
         assert interrupted[:-1] == [{"phase": "verifying"}]
         assert "detail" in interrupted[-1]
+
+
+@pytest.fixture
+def chat_browser(settings):
+    settings.app_env = "production"
+    settings.gemini_store_name = "fileSearchStores/chat"
+    settings.api_key = SecretStr("offline")
+    with TestClient(create_app(settings), base_url="https://testserver") as browser:
+        with Session(browser.app.state.engine) as session:
+            session.add(
+                Article(
+                    external_id=1,
+                    slug="first",
+                    title="Guide",
+                    source_url="https://optisigns.com/test",
+                    remote_file_id="fileSearchStores/chat/documents/first",
+                    content_hash="0" * 64,
+                    markdown_content="Guide",
+                    sync_status="synced",
+                )
+            )
+            session.commit()
+        yield browser
+
+
+def test_private_chat_replay(chat_browser, monkeypatch):
+    result = {
+        "content_markdown": "Select Apps.\n\nArticle URL: https://optisigns.com/test",
+        "citations": [
+            {"url": "https://optisigns.com/test", "title": "Guide", "slug": "first"}
+        ],
+    }
+    calls = []
+
+    def reply(*args):
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr("app.api.routes.chat.answer", reply)
+    monkeypatch.setattr("app.api.routes.chat.get_client", lambda s: Session())
+    payload = {"message": "How?"}
+    first = chat_browser.post("/api/chat", json=payload)
+    assert first.json() == result
+    assert first.headers["x-chat-cache"] == "miss"
+    assert "HttpOnly" in first.headers["set-cookie"]
+    assert "Secure" in first.headers["set-cookie"]
+    stream = chat_browser.post(
+        "/api/chat", json=payload, headers={"accept": "text/event-stream"}
+    )
+    assert stream.headers["x-chat-cache"] == "hit"
+    assert stream.text.index('"verified"') < stream.text.index("event: delta")
+    assert json.loads(stream.text.split("event: done\ndata: ")[1]) == result
+    assert chat_browser.app.state.limits.count == 2
+    assert len(calls) == 1
+    chat_browser.cookies.clear()
+    new_browser = chat_browser.post("/api/chat", json=payload)
+    assert new_browser.headers["x-chat-cache"] == "miss"
+    assert len(calls) == 2
+
+
+def test_stream_deadline_discards_partial_and_allows_retry(chat_browser, monkeypatch):
+    attempts = []
+
+    async def stalled(*args):
+        attempts.append(1)
+        yield "private draft"
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr("app.api.routes.chat.stream_text", stalled)
+    monkeypatch.setattr("app.api.routes.chat.CHAT_TIMEOUT", 0.1)
+    for _ in range(2):
+        response = chat_browser.post(
+            "/api/chat",
+            json={"message": "How?"},
+            headers={"accept": "text/event-stream"},
+        )
+        assert "event: error" in response.text
+        assert "event: done" not in response.text
+        assert "private draft" not in response.text
+        assert response.headers["x-chat-cache"] == "miss"
+    assert len(attempts) == 2

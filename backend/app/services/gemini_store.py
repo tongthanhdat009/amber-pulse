@@ -16,12 +16,17 @@ STORE_LABEL = "optibot-kb-store"
 def get_client(settings: Settings):
     if not settings.api_key:
         raise ValueError("Gemini key required")
-    return genai.Client(
+    client = genai.Client(
         api_key=settings.api_key.get_secret_value(),
         http_options=types.HttpOptions(
             timeout=75000, retry_options=types.HttpRetryOptions(attempts=1)
         ),
     )
+    # In google-genai 2.34, Interactions counts attempts=1 as one extra retry.
+    # Both transports have their own retry policy and create() has no override.
+    client.interactions.sdk_configuration.retry_config = None
+    client.aio.interactions.sdk_configuration.retry_config = None
+    return client
 
 
 def _validate_window(size: int, overlap: int) -> None:

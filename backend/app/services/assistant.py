@@ -28,7 +28,11 @@ BULLET_SYMBOLS = "•◦▪▫‣⁃●○◉■□◆◇∙‧·–—►‒▸
 MARKDOWN_MARKER = r"(?:[-+*]|\d{1,9}[.)])"
 CITATION = re.compile(
     rf"(?im)^(?:[^\S\n]|[>_~{BULLET_SYMBOLS}]|{MARKDOWN_MARKER})*"
-    r"Article[*_~]*[^\S\n]+[*_~]*URL[*_~]*[^\S\n]*:.*$"
+    r"Article[*_~]*[^\S\n]+[*_~]*URLs?[*_~]*[^\S\n]*:.*$"
+)
+URL_ITEM = re.compile(
+    rf"(?im)^[ \t]*(?:{MARKDOWN_MARKER}|[{BULLET_SYMBOLS}])[ \t]+"
+    r"<?(?:https?://|www\.)\S+[ \t]*$"
 )
 PLAIN_LIST_ITEM = re.compile(rf"^\s*(?:[{BULLET_SYMBOLS}]|{MARKDOWN_MARKER}\s)")
 DOCUMENT_PATH = re.compile(
@@ -221,10 +225,11 @@ def interaction_options(config: AssistantConfig, turns: list[dict]):
     return {
         "model": config.model_name,
         "store": False,
+        "automatic_continuation": False,
         "system_instruction": config.system_prompt,
         "input": inputs,
         "generation_config": {"thinking_level": "low"},
-        "timeout": 25,
+        "timeout": 14,
         "tools": [
             {
                 "type": "file_search",
@@ -252,9 +257,17 @@ def generate_options(config: AssistantConfig, turns: list[dict]):
                 }
             ],
             "thinking_config": {"thinking_level": "LOW"},
-            "http_options": {"timeout": 45000},
+            "http_options": {"timeout": 12_000},
         },
     }
+
+
+class StreamError(RuntimeError):
+    def __init__(self, code: str | None):
+        super().__init__("Gemini stream failed")
+        self.status_code = (
+            int(code) if code and re.fullmatch(r"[45][0-9]{2}", code) else None
+        )
 
 
 def can_retry(exc):
@@ -281,7 +294,7 @@ def classification_options(config: AssistantConfig, content: str, sources: Sourc
             "response_mime_type": "text/x.enum",
             "response_schema": {"type": "STRING", "enum": [*CONVERSATIONAL, "BLOCK"]},
             "thinking_config": {"thinking_level": "MINIMAL"},
-            "http_options": {"timeout": 10000},
+            "http_options": {"timeout": 6_000},
         },
     }
 
@@ -348,9 +361,9 @@ async def stream_text(
                         return
                     raise ValueError("Incomplete Gemini response")
                 elif event.event_type == "error":
-                    raise ValueError("Gemini stream failed")
+                    raise StreamError(event.error.code if event.error else None)
         raise ValueError("Gemini stream ended early")
-    except (APIStatusError, APITimeoutError) as exc:
+    except (APIStatusError, APITimeoutError, StreamError) as exc:
         # Replaying after the first chunk would splice two answers in the buffer.
         if started or not can_retry(exc):
             raise
@@ -460,7 +473,14 @@ def scrub_links(content: str) -> str:
     content = LINK_DEFINITION.sub("", content)
     content = MARKDOWN_LINK.sub(r"\1", content)
     content = CITATION.sub("", content)
+    content = URL_ITEM.sub("", content)
     return ARTICLE_LINK.sub("", content).strip()
+
+
+def article_title(citation: dict) -> str:
+    title = " ".join(scrub_links(citation["title"]).split())
+    literal = re.sub(r"([\\*_~\[\]<>#|&`]|^[-+])", r"\\\1", title or citation["slug"])
+    return re.sub(r"^(\d{1,9})([.)]) ", r"\1\\\2 ", literal)
 
 
 def finalize_answer(
@@ -488,11 +508,7 @@ def finalize_answer(
     if not content.strip(" \t\n<>*-+" + BULLET_SYMBOLS) or exceeds_bullet_limit(
         content
     ):
-        title = " ".join(scrub_links(citations[0]["title"]).split())
-        content = re.sub(
-            r"([\\*_~\[\]<>#|&`]|^[-+])", r"\\\1", title or citations[0]["slug"]
-        )
-        content = re.sub(r"^(\d{1,9})([.)]) ", r"\1\\\2 ", content)
+        content = article_title(citations[0])
     for citation in citations:
         content += "\n\nArticle URL: " + citation["url"]
     return {"content_markdown": content, "citations": citations}
