@@ -84,7 +84,15 @@ export async function streamChat(
           verifiedContent += delta.parse(JSON.parse(data)).text;
           onProgress({ phase: "verified", content: verifiedContent });
         }
-        if (kind === "done") return reply.parse(JSON.parse(data));
+        if (kind === "done") {
+          const result = reply.parse(JSON.parse(data));
+          if (result.status === "unverified") {
+            throw new Error(
+              "Could not verify an answer against the Help Center. Try rephrasing your question.",
+            );
+          }
+          return result;
+        }
         if (kind === "error")
           throw new Error("The answer was interrupted. Please try again.");
       }

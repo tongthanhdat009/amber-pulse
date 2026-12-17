@@ -13,10 +13,18 @@ const citation = z.object({
   slug: z.string(),
   title: z.string(),
 });
-export const reply = z.object({
-  content_markdown: z.string(),
-  citations: z.array(citation).max(3),
-});
+export const reply = z.discriminatedUnion("status", [
+  z.object({
+    status: z.undefined().optional(),
+    content_markdown: z.string(),
+    citations: z.array(citation).max(3),
+  }),
+  z.object({
+    status: z.literal("unverified"),
+    content_markdown: z.literal(""),
+    citations: z.tuple([]),
+  }),
+]);
 export const messages = z.array(
   z.discriminatedUnion("role", [
     z.object({ role: z.literal("user"), content: z.string() }),

@@ -107,6 +107,7 @@ def uncited_reply(client, respx_mock, message, text, verdict, stream):
         ("lolo", "What would you like help with in OptiSigns?", "CLARIFY"),
         ("Chào bạn", "Chào bạn! Mình có thể giúp gì cho bạn?", "SOCIAL"),
         ("World news?", "I can only help with OptiSigns questions.", "SCOPE"),
+        ("Hi", "Hello! I'm the support assistant for OptiSigns.com.", "SOCIAL"),
     ],
 )
 def test_conversation_keeps_gemini_wording(
@@ -114,6 +115,9 @@ def test_conversation_keeps_gemini_wording(
 ):
     reply = uncited_reply(client, respx_mock, message, text, verdict, stream)
     assert reply == {"content_markdown": text, "citations": []}
+    check = json.loads(respx_mock.calls.last.request.content)
+    assert "tools" not in check
+    assert json.loads(check["contents"][0]["parts"][0]["text"]) == text
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -124,6 +128,42 @@ def test_unsupported_claim_is_not_an_assistant_turn(
     text = "Did you know OptiSigns is free forever?"
     reply = uncited_reply(client, respx_mock, "Pricing?", text, verdict, stream)
     assert reply == {"status": "unverified", "content_markdown": "", "citations": []}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_classification_never_approves_a_mismatched_source(client, respx_mock, stream):
+    metadata = {
+        "groundingChunks": [GUIDE_CHUNK],
+        "groundingSupports": [{"groundingChunkIndices": [8]}],
+    }
+    frames = [metadata, metadata] if stream else [metadata]
+    result = fallback_reply(client, respx_mock, *frames)
+    assert result == {"status": "unverified", "content_markdown": "", "citations": []}
+    assert sum("/models/" in call.request.url.path for call in respx_mock.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[Hi](/help)",
+        "https://example.com",
+        "Visit optisigns.com/login",
+        "Try optisigns.com.example.org",
+        "- Hello",
+    ],
+)
+def test_uncited_markup_never_reaches_conversation_classifier(client, respx_mock, text):
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        json={
+            "id": "test",
+            "status": "completed",
+            "steps": [
+                {"type": "model_output", "content": [{"type": "text", "text": text}]}
+            ],
+        }
+    )
+    result = client.post("/api/chat", json={"message": "Hello"}).json()
+    assert result == {"status": "unverified", "content_markdown": "", "citations": []}
 
 
 @pytest.mark.parametrize(
@@ -256,11 +296,13 @@ def test_search_without_annotations_rechecks_grounding(client, respx_mock, finis
     assert final["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
 
 
-def fallback_reply(client, respx_mock, *metadata, finish="STOP"):
+def fallback_reply(client, respx_mock, *metadata, finish="STOP", citations=None):
     respx_mock.post(url__regex=r".*/interactions.*").respond(
         503, json={"error": {"message": "busy", "code": "service_unavailable"}}
     )
     candidates = [{"groundingMetadata": item} for item in metadata]
+    if citations is not None:
+        candidates[0]["citationMetadata"] = citations
     candidates[0]["content"] = {"role": "model", "parts": [{"text": "Use Settings."}]}
     candidates[-1]["finishReason"] = finish
     if len(candidates) == 1:
@@ -283,6 +325,28 @@ def fallback_reply(client, respx_mock, *metadata, finish="STOP"):
     if not result["citations"]:
         assert "event: delta" not in stream.text and '"verified"' not in stream.text
     return result
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "citations",
+    [
+        {},
+        {"citationSources": []},
+        {"citationSources": [{"uri": "https://example.org"}]},
+    ],
+)
+def test_empty_external_citations_preserve_file_search(
+    client, respx_mock, stream, citations
+):
+    frames = [{"groundingChunks": [GUIDE_CHUNK]}]
+    if stream:
+        frames.append({"groundingSupports": [{"groundingChunkIndices": [0]}]})
+    result = fallback_reply(client, respx_mock, *frames, citations=citations)
+    if citations.get("citationSources"):
+        assert result.get("status") == "unverified"
+    else:
+        assert result["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
 
 
 @pytest.mark.parametrize("stream", [False, True])

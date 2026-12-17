@@ -20,6 +20,7 @@ from app.db.seed import chat_ready, config_row
 from app.services.assistant import (
     Sources,
     answer,
+    classification_options,
     finalize_answer,
     generate_options,
     stream_text,
@@ -96,9 +97,9 @@ async def chat_stream(state, config, turns):
     sources = Sources()
     parts = []
 
-    def finish():
+    def finish(content, verdict):
         with Session(state.engine) as session:
-            return finalize_answer(session, config, "".join(parts), sources)
+            return finalize_answer(session, config, content, sources, verdict)
 
     try:
         with get_client(state.settings) as client:
@@ -111,12 +112,20 @@ async def chat_stream(state, config, turns):
                         yield event("status", {"phase": "verifying"})
                     parts.append(text)
                 # Interactions occasionally omits annotations even after a successful search.
-                if sources.search_completed and not sources.references:
+                if sources.needs_grounding:
                     result = await upstream.models.generate_content(
                         **generate_options(config, turns)
                     )
-                    parts = [sources.generated_text(result)]
-        result = await run_in_threadpool(finish)
+                    content = sources.generated_text(result)
+                else:
+                    content = "".join(parts)
+                options = classification_options(config, content, sources)
+                verdict = (
+                    await upstream.models.generate_content(**options)
+                    if options
+                    else None
+                )
+        result = await run_in_threadpool(finish, content, verdict)
     except CHAT_ERRORS:
         yield event("error", {"detail": ERROR_MESSAGE})
         return

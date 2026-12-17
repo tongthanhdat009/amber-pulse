@@ -77,7 +77,10 @@ def chat(client, respx_mock, text, stream=False):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("text", [FIVE_ITEMS + "\n- Publish", "Article URL: " + URL])
+@pytest.mark.parametrize(
+    "text",
+    [FIVE_ITEMS + "\n- Publish", "Article URL: " + URL, "<" + URL + ">", "- " + URL],
+)
 def test_link_only_answer_uses_verified_article_title(client, respx_mock, stream, text):
     reply = chat(client, respx_mock, text, stream)
     assert reply["content_markdown"] == "Guide\n\nArticle URL: " + URL
