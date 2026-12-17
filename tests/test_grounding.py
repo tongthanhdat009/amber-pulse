@@ -220,10 +220,41 @@ def test_conversation_keeps_gemini_wording(
 ):
     reply = uncited_reply(client, respx_mock, message, text, verdict, stream)
     assert reply == {"content_markdown": text, "citations": []}
-    assert respx_mock.calls.last.request.extensions["timeout"]["read"] == 6
+    assert int(respx_mock.calls.last.request.headers["X-Server-Timeout"]) >= 10
     check = json.loads(respx_mock.calls.last.request.content)
     assert "tools" not in check
     assert json.loads(check["contents"][0]["parts"][0]["text"]) == text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_each_gemini_call_including_classification_consumes_quota(
+    client, respx_mock, monkeypatch, stream
+):
+    now = 100
+    monkeypatch.setattr("app.services.gemini_store.monotonic", lambda: now)
+    quota = client.app.state.chat_quota
+    for _ in range(13):
+        quota.before_send(None)
+
+    reply = uncited_reply(client, respx_mock, "Hi", "Hello!", "SOCIAL", stream)
+    assert reply["content_markdown"] == "Hello!"
+    assert len(respx_mock.calls) == 2
+    monkeypatch.setattr("app.api.routes.chat.CHAT_TIMEOUT", 0.2)
+    headers = {} if stream else {"Accept": "text/event-stream"}
+    blocked = client.post("/api/chat", json={"message": "Thanks"}, headers=headers)
+    if stream:
+        assert blocked.status_code == 502
+    else:
+        assert "event: error" in blocked.text
+    assert len(respx_mock.calls) == 2
+    now += 61
+    retry = client.post(
+        "/api/chat",
+        json={"message": "Thanks"},
+        headers={"Accept": "text/event-stream"} if stream else {},
+    )
+    assert "Hello!" in retry.text
+    assert len(respx_mock.calls) == 4
 
 
 @pytest.mark.parametrize("stream", [False, True])
