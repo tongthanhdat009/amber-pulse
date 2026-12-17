@@ -26,7 +26,6 @@ def configuration(request: Request):
         return {
             **config.model_dump(
                 include={
-                    "system_prompt",
                     "model_name",
                     "max_tokens_per_chunk",
                     "max_overlap_tokens",

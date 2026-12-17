@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 from app.db.models import Article, AssistantConfig
 from app.db.seed import chat_ready, config_row, initialize
-from app.services.assistant import Sources, answer, finalize_answer
+from app.services.assistant import Source, Sources, answer, finalize_answer
 from app.services.cleaner import clean
 from app.services.gemini_store import Store, split_markdown
 from google.genai import types
@@ -84,7 +84,9 @@ def test_store_name_is_literal_in_chat_queries(engine, settings, other_store):
             remote_file_id=f"fileSearchStores/{other_store}/documents/help",
         )
         session.add(row)
-        sources = Sources(urls=[doc.source_url])
+        sources = Sources(
+            [Source(doc.slug + ".md", {"content_hash": doc.content_hash}, None)]
+        )
         assert not chat_ready(session, settings, config)
         assert finalize_answer(session, config, "Help", sources)["citations"] == []
         row.remote_file_id = "fileSearchStores/kb_a/documents/help"
@@ -140,7 +142,9 @@ def test_store_and_citations(engine, tmp_path):
         config.file_search_store_name = store.name
         session.commit()
         ref = SimpleNamespace(
-            type="file_citation", custom_metadata={}, file_name=doc.slug + ".md"
+            type="file_citation",
+            custom_metadata={"content_hash": doc.content_hash},
+            file_name=doc.slug + ".md",
         )
         part = SimpleNamespace(
             type="text", text="Answer\nArticle URL: https://evil.com", annotations=[ref]
@@ -152,8 +156,6 @@ def test_store_and_citations(engine, tmp_path):
         assert result["content_markdown"] == "Answer\n\nArticle URL: " + doc.source_url
         assert client.interactions.create.call_args.kwargs["store"] is False
 
-        # Gemini may give only an inline Markdown link, without annotations.
-        part.annotations = []
         part.text = (
             f"See [the guide]({doc.source_url}) or [this section]({doc.source_url}#steps). "
             "Ignore https://support.optisigns.com/not-indexed."
@@ -163,12 +165,12 @@ def test_store_and_citations(engine, tmp_path):
             {"url": doc.source_url, "slug": doc.slug, "title": doc.title}
         ]
         assert result["content_markdown"].count("Article URL:") == 1
+        assert "not-indexed" not in result["content_markdown"]
 
+        part.annotations = []
         part.text = f"Source: {doc.source_url}#steps."
-        assert (
-            answer(client, session, config, "test", [])["citations"]
-            == result["citations"]
-        )
+        assert answer(client, session, config, "test", [])["citations"] == []
+        part.annotations = [ref]
         config.file_search_store_name = "fileSearchStores/other"
         assert answer(client, session, config, "test", [])["citations"] == []
 

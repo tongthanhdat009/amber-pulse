@@ -59,9 +59,11 @@ function CodeBlock({ children }: { children: ReactNode }) {
 export default function MarkdownRenderer({
   text,
   images = false,
+  links = true,
 }: {
   text: string;
   images?: boolean;
+  links?: boolean;
 }) {
   return (
     <div className="prose prose-sm max-w-none prose-slate markdown">
@@ -72,7 +74,7 @@ export default function MarkdownRenderer({
         components={{
           pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
           a: ({ href, children }) => {
-            const url = sourceURL(href);
+            const url = links && sourceURL(href);
             return url ? (
               <a href={url} target="_blank" rel="noopener noreferrer">
                 {children}

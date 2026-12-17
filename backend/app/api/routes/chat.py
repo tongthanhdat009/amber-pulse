@@ -1,4 +1,5 @@
 import json
+import re
 from collections import deque
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -17,10 +18,23 @@ from sqlmodel import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.db.seed import chat_ready, config_row
-from app.services.assistant import Sources, answer, finalize_answer, stream_text
+from app.services.assistant import (
+    Sources,
+    answer,
+    finalize_answer,
+    generate_options,
+    stream_text,
+)
 from app.services.gemini_store import get_client
 
 router = APIRouter()
+LINK_MARKERS = ("https://", "http://", "www.", "article url:", "[", "<")
+LINK_START = re.compile("|".join(map(re.escape, LINK_MARKERS)), re.IGNORECASE)
+LINK_PREFIXES = sorted(
+    (marker[:size] for marker in LINK_MARKERS for size in range(1, len(marker))),
+    key=len,
+    reverse=True,
+)
 
 
 class Turn(BaseModel):
@@ -89,6 +103,8 @@ async def chat_stream(state, config, turns):
     yield ": connected\n\n"
     sources = Sources()
     parts = []
+    pending = ""
+    link_seen = False
 
     def finish():
         with Session(state.engine) as session:
@@ -102,7 +118,29 @@ async def chat_stream(state, config, turns):
             ):
                 async for text in stream:
                     parts.append(text)
-                    yield event("delta", {"text": text})
+                    # File Search annotations arrive after the text, sometimes after a split URL.
+                    if link_seen:
+                        continue
+                    pending += text
+                    marker = LINK_START.search(pending)
+                    if marker:
+                        link_seen = True
+                        cut = marker.start()
+                    else:
+                        tail = pending.lower()
+                        hold = next(
+                            (len(p) for p in LINK_PREFIXES if tail.endswith(p)), 0
+                        )
+                        cut = len(pending) - hold
+                    if cut:
+                        yield event("delta", {"text": pending[:cut]})
+                        pending = pending[cut:]
+                # Interactions occasionally omits annotations even after a successful search.
+                if sources.search_completed and not sources.references:
+                    result = await upstream.models.generate_content(
+                        **generate_options(config, turns)
+                    )
+                    parts = [sources.generated_text(result)]
         result = await run_in_threadpool(finish)
     except CHAT_ERRORS:
         yield event("error", {"detail": ERROR_MESSAGE})

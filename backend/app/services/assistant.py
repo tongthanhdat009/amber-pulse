@@ -5,6 +5,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 
 from google.genai._interactions import APIStatusError, APITimeoutError
+from google.genai.types import GroundingChunk, GroundingMetadata
 from sqlmodel import Session, select
 
 from app.config import Settings
@@ -15,38 +16,117 @@ from app.services.cleaner import valid_url
 from app.services.gemini_store import get_client
 
 CITATION = re.compile(r"(?im)^[ \t>*•-]*Article URL:.*$")
-ARTICLE_SUFFIX = re.compile(r"(?:\.part-[0-9]{4,})?\.md\Z")
-ARTICLE_LINK = re.compile(r"""https://[^\s)<>"'\]*`]+""")
+ARTICLE_LINK = re.compile(r"""(?i)(?:https?://|www\.)[^\s)<>"'\]*]+""")
+LINK_DEFINITION = re.compile(r"(?m)^[ \t>]*\[[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?.*$")
+MARKDOWN_LINK = re.compile(r"!?\[([^\]\n]*)\](?:\([^)\n]*\)|\[[^\]\n]*\])")
+UNVERIFIED = (
+    "I couldn't verify an answer in the OptiSigns help articles. "
+    "Please try rephrasing your question."
+)
+
+
+@dataclass
+class Source:
+    filename: str | None
+    metadata: dict[str, str]
+    store: str | None
+    document: str | None = None
+
+    def matches(self, row, config: AssistantConfig) -> bool:
+        fields = self.metadata
+        if self.store and self.store != config.file_search_store_name:
+            return False
+        expected = {
+            "content_hash": row.content_hash,
+            "source_url": row.source_url,
+            "slug": row.slug,
+            "external_id": str(row.external_id),
+            "optibot_store": config.file_search_store_name,
+        }
+        if any(fields.get(key, value) != value for key, value in expected.items()):
+            return False
+
+        names = {row.remote_file_id, row.name}
+        if self.document and self.document not in names:
+            return False
+        if self.filename and self.filename.startswith("fileSearchStores/"):
+            return self.filename in names
+        if not self.document and not fields.get("content_hash"):
+            return False
+
+        display_name = f"{row.slug}.md"
+        if row.name and row.chunk_count > 1:
+            part = fields.get("part", "")
+            window = f"{config.max_tokens_per_chunk}:{config.max_overlap_tokens}"
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", part):
+                return False
+            if int(part) > row.chunk_count or fields.get("window") != window:
+                return False
+            display_name = f"{row.slug}.part-{int(part):04d}.md"
+        elif "part" in fields or "window" in fields:
+            return False
+        return not self.filename or self.filename == display_name
+
+
+def supported_chunks(frames: list[GroundingMetadata]) -> list[GroundingChunk]:
+    retrieved = [chunk for frame in frames for chunk in frame.grounding_chunks or []]
+    if all(frame.grounding_supports is None for frame in frames):
+        return retrieved
+
+    selected = []
+    for frame in frames:
+        # Indices refer to this frame's chunks. SSE can send supports separately.
+        chunks = frame.grounding_chunks or retrieved
+        for support in frame.grounding_supports or []:
+            if not support.grounding_chunk_indices:
+                return []
+            for index in support.grounding_chunk_indices:
+                if not 0 <= index < len(chunks) or not chunks[index].retrieved_context:
+                    return []
+                selected.append(chunks[index])
+    return selected
 
 
 @dataclass
 class Sources:
-    urls: list[str] = field(default_factory=list)
-    filenames: list[str] = field(default_factory=list)
+    references: list[Source] = field(default_factory=list)
+    search_completed: bool = False
+
+    def generated_text(self, response) -> str:
+        if not response.candidates:
+            raise ValueError("No candidate")
+        metadata = response.candidates[0].grounding_metadata
+        self.grounding([metadata] if metadata else [])
+        return response.text or ""
 
     def annotations(self, refs):
         for ref in refs or []:
             if ref.type == "file_citation":
-                url = (ref.custom_metadata or {}).get("source_url")
-                if url:
-                    self.urls.append(url)
-                if ref.file_name:
-                    self.filenames.append(ref.file_name)
+                self.references.append(
+                    Source(
+                        ref.file_name,
+                        ref.custom_metadata or {},
+                        getattr(ref, "document_uri", None),
+                    )
+                )
 
-    def grounding(self, metadata):
-        if not metadata:
-            return
-        for chunk in metadata.grounding_chunks or []:
+    def grounding(self, frames: list[GroundingMetadata]):
+        self.references.clear()
+        for chunk in supported_chunks(frames):
             context = chunk.retrieved_context
-            if not context:
-                continue
-            if context.title:
-                self.filenames.append(context.title)
-            self.urls.extend(
-                item.string_value
-                for item in context.custom_metadata or []
-                if item.key == "source_url" and item.string_value
-            )
+            if context:
+                fields = {
+                    item.key: item.string_value
+                    for item in context.custom_metadata or []
+                }
+                self.references.append(
+                    Source(
+                        context.title,
+                        fields,
+                        context.file_search_store,
+                        context.document_name,
+                    )
+                )
 
 
 def interaction_options(config: AssistantConfig, turns: list[dict]):
@@ -108,22 +188,21 @@ def answer(
     except (APIStatusError, APITimeoutError) as exc:
         if not can_retry(exc):
             raise
-        result = client.models.generate_content(**generate_options(config, turns))
-        if not result.candidates:
-            raise ValueError("No candidate")
-        sources.grounding(result.candidates[0].grounding_metadata)
-        content = result.text or ""
     else:
         texts = []
         for step in reply.steps or []:
+            if step.type == "file_search_result":
+                sources.search_completed = True
             if step.type != "model_output":
                 continue
             for part in step.content or []:
                 if part.type == "text":
                     texts.append(part.text or "")
                     sources.annotations(part.annotations)
-        content = "\n".join(texts)
-    return finalize_answer(session, config, content, sources)
+        if sources.references or not sources.search_completed:
+            return finalize_answer(session, config, "\n".join(texts), sources)
+    result = client.models.generate_content(**generate_options(config, turns))
+    return finalize_answer(session, config, sources.generated_text(result), sources)
 
 
 async def stream_text(
@@ -137,11 +216,11 @@ async def stream_text(
         )
         async with stream:
             async for event in stream:
-                if (
-                    event.event_type == "step.start"
-                    and event.step.type == "model_output"
-                ):
-                    outputs.add(event.index)
+                if event.event_type == "step.start":
+                    if event.step.type == "model_output":
+                        outputs.add(event.index)
+                    elif event.step.type == "file_search_result":
+                        sources.search_completed = True
                 elif event.event_type == "step.delta" and event.index in outputs:
                     delta = event.delta
                     if delta.type == "text" and delta.text:
@@ -161,52 +240,80 @@ async def stream_text(
         if started or not can_retry(exc):
             raise
 
+    sources.search_completed = False
     stream = await client.models.generate_content_stream(
         **generate_options(config, turns)
     )
+    frames = []
     async with aclosing(stream):
         async for chunk in stream:
             if not chunk.candidates:
                 continue
             candidate = chunk.candidates[0]
-            sources.grounding(candidate.grounding_metadata)
+            if candidate.grounding_metadata:
+                frames.append(candidate.grounding_metadata)
             if chunk.text:
                 yield chunk.text
             if candidate.finish_reason == "STOP":
+                sources.grounding(frames)
                 return
     raise ValueError("Incomplete Gemini response")
+
+
+def citations_for(session: Session, config: AssistantConfig, sources: Sources):
+    references = sources.references
+    if not references:
+        return []
+    hashes = {ref.metadata.get("content_hash") for ref in references}
+    names = {
+        name for ref in references for name in (ref.filename, ref.document) if name
+    }
+    rows = session.exec(
+        select(
+            Article.remote_file_id,
+            Article.content_hash,
+            Article.slug,
+            Article.external_id,
+            Article.source_url,
+            Article.title,
+            Article.chunk_count,
+            ArticleChunk.name,
+        )
+        .outerjoin(ArticleChunk, ArticleChunk.article_id == Article.id)
+        .where(
+            Article.sync_status == "synced",
+            in_store(Article.remote_file_id, config.file_search_store_name),
+            (Article.content_hash.in_(hashes))
+            | (Article.remote_file_id.in_(names))
+            | (ArticleChunk.name.in_(names)),
+        )
+    ).all()
+    citations = {}
+    for ref in references:
+        row = next((row for row in rows if ref.matches(row, config)), None)
+        if not row or not valid_url(row.source_url):
+            return []
+        citations[row.source_url] = {
+            "url": row.source_url,
+            "slug": row.slug,
+            "title": row.title,
+        }
+    return list(citations.values())[:3]
 
 
 def finalize_answer(
     session: Session, config: AssistantConfig, content: str, sources: Sources
 ):
-    urls = sources.urls.copy()
-    filenames = sources.filenames
     if not content.strip():
         raise ValueError("No answer")
-    # Gemini also cites inline Markdown links without a standalone Article URL line.
-    urls.extend(link.rstrip(".,;:!?") for link in ARTICLE_LINK.findall(content))
-    content = CITATION.sub("", content).strip()
-    slugs = [ARTICLE_SUFFIX.sub("", name) for name in filenames]
-    urls = list(dict.fromkeys(url.partition("#")[0] for url in urls if valid_url(url)))
-    rows = session.exec(
-        select(Article).where(
-            Article.sync_status == "synced",
-            in_store(Article.remote_file_id, config.file_search_store_name),
-            (Article.source_url.in_(urls))
-            | (Article.slug.in_(slugs))
-            | (Article.remote_file_id.in_(filenames))
-            | Article.id.in_(
-                select(ArticleChunk.article_id).where(ArticleChunk.name.in_(filenames))
-            ),
-        )
-    ).all()
-    by_url = {row.source_url: row for row in rows if valid_url(row.source_url)}
-    citations = [
-        {"url": url, "slug": by_url[url].slug, "title": by_url[url].title}
-        for url in dict.fromkeys([*urls, *by_url])
-        if url in by_url
-    ][:3]
+    citations = citations_for(session, config, sources)
+    if not citations:
+        return {"content_markdown": UNVERIFIED, "citations": []}
+
+    content = CITATION.sub("", content)
+    content = LINK_DEFINITION.sub("", content)
+    content = MARKDOWN_LINK.sub(r"\1", content)
+    content = ARTICLE_LINK.sub("", content).strip()
     for citation in citations:
         content += "\n\nArticle URL: " + citation["url"]
     return {"content_markdown": content, "citations": citations}

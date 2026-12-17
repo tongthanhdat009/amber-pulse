@@ -47,7 +47,10 @@ def test_sdk_roundtrip(settings, engine, respx_mock):
                             "annotations": [
                                 {
                                     "type": "file_citation",
-                                    "custom_metadata": {"source_url": doc.source_url},
+                                    "custom_metadata": {
+                                        "source_url": doc.source_url,
+                                        "content_hash": doc.content_hash,
+                                    },
                                 }
                             ],
                         }
@@ -130,7 +133,12 @@ def test_busy_interactions_preserves_file_search(settings, engine, respx_mock):
                     "content": {"role": "model", "parts": [{"text": "See the guide."}]},
                     "groundingMetadata": {
                         "groundingChunks": [
-                            {"retrievedContext": {"title": "42-example.md"}}
+                            {
+                                "retrievedContext": {
+                                    "title": "42-example.md",
+                                    "documentName": store_name + "/documents/a",
+                                }
+                            }
                         ]
                     },
                 }

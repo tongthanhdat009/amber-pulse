@@ -34,7 +34,12 @@ type Pending = {
 };
 
 const AnswerBody = memo(function AnswerBody({ content }: { content: string }) {
-  return <MarkdownRenderer text={content.replace(/^Article URL: .*$/gm, "")} />;
+  return (
+    <MarkdownRenderer
+      text={content.replace(/^Article URL: .*$/gm, "")}
+      links={false}
+    />
+  );
 });
 
 function Answer({

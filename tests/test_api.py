@@ -2,7 +2,7 @@ import json
 
 import pytest
 from app.api.main import create_app
-from app.db.models import Article, SyncRun, now
+from app.db.models import Article, ArticleChunk, SyncRun, now
 from app.db.session import SYNC_LOCK_ID, lock
 from fastapi.testclient import TestClient
 from google.genai._interactions import APIError as InteractionError
@@ -120,7 +120,9 @@ def test_chat_limit_and_trigger(settings, monkeypatch):
                 )
             )
             session.commit()
-        assert c.get("/api/config/assistant").json()["chat_ready"]
+        config = c.get("/api/config/assistant").json()
+        assert config["chat_ready"]
+        assert "system_prompt" not in config
         assert c.post("/api/chat", json={"message": "x" * 1001}).status_code == 422
 
         def unavailable(*args):
@@ -149,6 +151,42 @@ def test_chat_limit_and_trigger(settings, monkeypatch):
                 c.get("/api/sync/runs/" + str(r.json()["run_id"])).json()["status"]
                 == "failed"
             )
+
+
+def test_verified_chunks_require_the_complete_synced_article(settings):
+    settings.gemini_store_name = "fileSearchStores/test"
+    with (
+        TestClient(create_app(settings)) as client,
+        Session(client.app.state.engine) as session,
+    ):
+        row = Article(
+            external_id=42,
+            slug="42-guide",
+            title="Guide",
+            source_url="https://support.optisigns.com/guide",
+            content_hash="a" * 64,
+            markdown_content="Guide",
+            sync_status="synced",
+            chunk_count=2,
+            remote_file_id="fileSearchStores/test/documents/1",
+        )
+        session.add(row)
+        session.flush()
+        session.add(ArticleChunk(name=row.remote_file_id, article_id=row.id))
+        session.commit()
+
+        def verified():
+            return client.get("/api/articles").json()[0]["chunks_verified"]
+
+        assert not verified()
+        session.add(
+            ArticleChunk(name="fileSearchStores/test/documents/2", article_id=row.id)
+        )
+        session.commit()
+        assert verified()
+        row.sync_status = "failed"
+        session.commit()
+        assert not verified()
 
 
 def test_streaming_chat(settings, respx_mock):
@@ -209,7 +247,17 @@ def test_streaming_chat(settings, respx_mock):
             delta(
                 "text_annotation_delta",
                 annotations=[
-                    {"type": "file_citation", "custom_metadata": {"source_url": url}}
+                    {
+                        "type": "file_citation",
+                        "file_name": "first.md",
+                        "document_uri": settings.gemini_store_name,
+                        "custom_metadata": {
+                            "source_url": url,
+                            "slug": "first",
+                            "external_id": "1",
+                            "content_hash": "0" * 64,
+                        },
+                    }
                 ],
             ),
             {
@@ -236,7 +284,11 @@ def test_streaming_chat(settings, respx_mock):
                     {"type": "file_citation", "file_name": name} for name in filenames
                 ],
             )
-            assert send(c, [*events[:-2], references, events[-1]]) == data
+            result = send(c, [*events[:-2], references, events[-1]])
+            if filenames == ["fileSearchStores/test/documents/a"]:
+                assert result == data
+            else:
+                assert result[-1]["citations"] == []
         interrupted = send(c, events[:-1])
         assert interrupted[:2] == data[:2]
         assert "detail" in interrupted[-1]
