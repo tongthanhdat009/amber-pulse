@@ -46,16 +46,38 @@ def seed_base(session: Session, settings: Settings):
 
 
 def seed_demo(session: Session):
+    files = sorted(Path(__file__).with_name("fixtures").glob("demo-*.md"))
+    if not files:
+        raise FileNotFoundError("Demo fixtures are missing")
+    obsolete_demo_items = session.exec(
+        select(Article, SyncRunItem)
+        .join(SyncRunItem, SyncRunItem.article_id == Article.id)
+        .join(SyncRun, SyncRun.id == SyncRunItem.sync_run_id)
+        .where(
+            Article.external_id < 0,
+            Article.section_name == "Demo",
+            Article.slug.not_in([file.stem for file in files]),
+            SyncRun.trigger_type == "demo",
+            SyncRunItem.detail == Article.slug,
+        )
+    )
+    for article, item in obsolete_demo_items:
+        session.delete(item)
+        session.delete(article)
+
     samples = []
-    for num, file in enumerate(
-        sorted(Path(__file__).with_name("fixtures").glob("*.md")), 1
-    ):
+    for num, file in enumerate(files, 1):
         md = file.read_text(encoding="utf-8")
         row = session.exec(
-            select(Article).where(Article.external_id == -num)
+            select(Article).where(
+                Article.slug == file.stem,
+                Article.external_id < 0,
+                Article.section_name == "Demo",
+            )
         ).one_or_none()
         if not row:
-            row = Article(external_id=-num, slug=file.stem)
+            row = Article(slug=file.stem)
+        row.external_id = -num
         row.title = md.splitlines()[0][2:]
         row.source_url = md.splitlines()[2].removeprefix("Article URL: ")
         row.markdown_content = md
@@ -65,8 +87,9 @@ def seed_demo(session: Session):
         session.add(row)
         samples.append(row)
     session.flush()
+    count = len(samples)
     for action in ("added", "skipped"):
-        marker = f"Offline demo: 3 articles {action}"
+        marker = f"Offline demo: {count} articles {action}"
         if session.exec(
             select(SyncRun).where(
                 SyncRun.trigger_type == "demo", SyncRun.log_output == marker
@@ -76,14 +99,14 @@ def seed_demo(session: Session):
         run = SyncRun(
             trigger_type="demo",
             status="success",
-            articles_fetched=3,
+            articles_fetched=count,
             log_output=marker,
             finished_at=now(),
         )
         if action == "added":
-            run.added_count = 3
+            run.added_count = count
         else:
-            run.skipped_count = 3
+            run.skipped_count = count
         session.add(run)
         session.flush()
         for article in samples:
