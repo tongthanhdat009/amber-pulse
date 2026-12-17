@@ -56,7 +56,7 @@ The following fields come from the SDK call and OptiBot's citation checks. Store
 }
 ```
 
-Run the same question after [indexing the articles](../README.md#run-locally). The CLI prints the answer and store inventory. Gemini can cite different parts on a later run.
+Follow the [local setup steps](../README.md) to index the articles, then run the same question. The CLI prints the answer and store inventory. Gemini can cite different parts on a later run.
 
 ```sh
 python -m app.services.assistant "How do I add a YouTube video?"
