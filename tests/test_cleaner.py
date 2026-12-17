@@ -23,12 +23,16 @@ def test_clean(tmp_path):
     data = source(0)
     data["body"] = """<!-- noise --><nav>noise</nav><script>noise</script>
     <h1>Heading</h1><a href="/hc/a">Relative</a>
+    <p><a href="#CreatingAYouTubeApp">Creating a YouTube App</a></p>
+    <h2 id="CreatingAYouTubeApp">Creating a YouTube App</h2>
     <pre><code class="language-json">{"a":42}</code></pre>"""
     doc = clean(data)
     assert "noise" not in doc.markdown_content
     for part in [
         "## Heading",
         "[Relative](/hc/a)",
+        "[Creating a YouTube App](#CreatingAYouTubeApp)",
+        "## Creating a YouTube App",
         "\n```json",
         "Article URL: " + data["html_url"],
     ]:

@@ -7,6 +7,29 @@ const path = fileURLToPath(new URL("../src/api/streamChat.ts", import.meta.url))
 const { module } = await runnerImport(path, { configFile: false });
 const { streamChat } = module;
 
+test("article fragments need a trusted source and keep the original section ID", async () => {
+  const { sourceURL } = await import("../src/api/index.ts");
+  const article = "https://support.optisigns.com/hc/en-us/articles/360051014713";
+  const section = "#CreatingAYouTubeApp";
+  assert.equal(sourceURL(section, article), article + section);
+  assert.equal(sourceURL("#Use%20Cases", article), article + "#Use%20Cases");
+  assert.equal(
+    sourceURL("./42#Setup", article),
+    "https://support.optisigns.com/hc/en-us/articles/42#Setup",
+  );
+  assert.equal(
+    sourceURL("../help", article),
+    "https://support.optisigns.com/hc/en-us/help",
+  );
+  assert.equal(sourceURL("https://evil.com/link", article), undefined);
+  assert.equal(sourceURL(section), undefined);
+  assert.equal(sourceURL(section, "https://evil.com"), undefined);
+  assert.equal(sourceURL(section, "http://support.optisigns.com"), undefined);
+  assert.equal(sourceURL("//evil.com", article), undefined);
+  assert.equal(sourceURL("javascript:alert(1)", article), undefined);
+  assert.equal(sourceURL("/hc/a", article), "https://support.optisigns.com/hc/a");
+});
+
 function event(kind, data) {
   return `event: ${kind}\r\ndata: ${JSON.stringify(data)}\r\n\r\n`;
 }
