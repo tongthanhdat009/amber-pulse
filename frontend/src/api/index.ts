@@ -2,11 +2,8 @@ import { z } from "zod";
 import { useQuery } from "@tanstack/react-query";
 
 const settings = z.object({
-  system_prompt: z.string(),
   model_name: z.string(),
   starter_prompts: z.array(z.string()),
-  max_tokens_per_chunk: z.number(),
-  max_overlap_tokens: z.number(),
   article_count: z.number(),
   chat_ready: z.boolean(),
 });

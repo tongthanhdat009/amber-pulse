@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import {
   ArrowLeft,
-  ChevronDown,
+  CircleHelp,
   Maximize2,
   PanelLeft,
   PanelRightOpen,
@@ -15,7 +15,6 @@ import {
 } from "lucide-react";
 import { date, useConfig, useRuns } from "./api";
 import { Sidebar, type Screen } from "./components/layout/Sidebar";
-import { Dialog } from "./components/layout/Dialog";
 import { useChats } from "./components/chat/useChats";
 import { OptiBotChatView } from "./components/chat/OptiBotChatView";
 import { ArticleInspector } from "./components/kb/ArticleInspector";
@@ -24,16 +23,26 @@ import "@fontsource-variable/inter/index.css";
 import "@fontsource-variable/jetbrains-mono/index.css";
 import "highlight.js/styles/github-dark.css";
 import "./styles.css";
+import { useGuide } from "./components/guide/Guide";
 
 const narrow = window.matchMedia("(max-width: 880px)");
 
 function App() {
-  const [screen, select] = useState<Screen>({ kind: "Chat" });
+  const [page, select] = useState<Screen>({ kind: "Chat" });
+  const chat = useChats();
+  const guide = useGuide(page, chat.current?.history.at(-1));
+  const tour = guide.active?.id;
+  const screen: Screen =
+    tour === "articles"
+      ? { kind: "Knowledge Base", slug: "" }
+      : tour === "sync"
+        ? { kind: "Sync Logs" }
+        : tour === "chat"
+          ? { kind: "Chat" }
+          : page;
   const [collapsed, collapse] = useState(false);
   const [mobileOpen, openMobile] = useState(false);
   const [widget, toggle] = useState(false);
-  const [prompt, showPrompt] = useState(false);
-  const chat = useChats();
   const { data: config, error } = useConfig();
   const { data: runs } = useRuns();
   const latest = runs?.[0];
@@ -81,8 +90,8 @@ function App() {
     <div
       className={
         "workspace" +
-        (collapsed ? " collapsed" : "") +
-        (mobileOpen ? " menu-open" : "")
+        (collapsed && tour !== "workspace" ? " collapsed" : "") +
+        (mobileOpen || tour === "workspace" ? " menu-open" : "")
       }
     >
       <Sidebar
@@ -96,7 +105,6 @@ function App() {
         config={config}
         status={status}
         mobileOpen={mobileOpen}
-        prompt={() => showPrompt(true)}
       />
       <main inert={mobileOpen}>
         <header className="topbar">
@@ -111,14 +119,7 @@ function App() {
             <PanelLeft />
           </button>
           {onChat ? (
-            <button
-              className="model"
-              title="View model and system prompt"
-              onClick={() => showPrompt(true)}
-            >
-              {model || "OptiBot"}
-              <ChevronDown />
-            </button>
+            <span className="model">{model || "OptiBot"}</span>
           ) : (
             <>
               <button
@@ -132,6 +133,16 @@ function App() {
             </>
           )}
           <div className="tools">
+            <button
+              className="guide-trigger"
+              aria-label="User guide"
+              aria-haspopup="dialog"
+              title="User guide"
+              onClick={guide.open}
+            >
+              <CircleHelp />
+              <span>Guide</span>
+            </button>
             <button
               className="icon-button compact-new"
               aria-label="New chat"
@@ -188,24 +199,24 @@ function App() {
             </div>
           )}
         </div>
-        {!onChat && (
-          <div className="utility-view">
-            {screen.kind === "Knowledge Base" && (
-              <ArticleInspector initial={screen.slug} />
-            )}
-            {screen.kind === "Sync Logs" && <SyncLogs />}
+        {(page.kind === "Knowledge Base" || tour === "articles") && (
+          <div
+            className="utility-view"
+            hidden={screen.kind !== "Knowledge Base"}
+          >
+            <ArticleInspector
+              initial={page.kind === "Knowledge Base" ? page.slug : ""}
+              preview={tour === "articles" ? guide.active?.index : undefined}
+            />
+          </div>
+        )}
+        {(page.kind === "Sync Logs" || tour === "sync") && (
+          <div className="utility-view" hidden={screen.kind !== "Sync Logs"}>
+            <SyncLogs />
           </div>
         )}
       </main>
-      {prompt && config && (
-        <Dialog title="System prompt" close={() => showPrompt(false)}>
-          <code>{config.system_prompt}</code>
-          <p>
-            {config.model_name} · {config.max_tokens_per_chunk} words per chunk
-            · {config.max_overlap_tokens} overlap
-          </p>
-        </Dialog>
-      )}
+      {guide.overlay}
     </div>
   );
 }

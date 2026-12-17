@@ -1,0 +1,144 @@
+.guide-center {
+  width: min(480px, 92vw - 48px);
+  font-size: 13px;
+}
+
+.guide-progress,
+.guide-launch,
+.guide-symbol {
+  display: flex;
+  align-items: center;
+}
+
+.guide-progress {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-weight: 550;
+}
+
+.guide-progress button {
+  font-size: 12px;
+  color: var(--deep);
+  padding-block: 5px;
+  gap: 5px;
+}
+
+.guide-progress button:enabled:hover,
+.guide-center summary:hover {
+  text-decoration: underline;
+}
+
+.guide-progress svg,
+.guide-launch svg {
+  width: 15px;
+  height: 15px;
+}
+
+.guide-meter {
+  display: flex;
+  gap: 4px;
+  margin: 6px 0 18px;
+}
+
+.guide-meter span {
+  flex: 1;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--line);
+}
+
+.guide-meter .filled {
+  background: var(--green);
+}
+
+.guide-tour {
+  width: 100%;
+  text-align: left;
+  padding: 12px;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  margin-bottom: 8px;
+}
+
+.guide-tour[aria-current] {
+  background: var(--tint);
+  border-color: #b6e5d6;
+}
+
+.guide-tour:hover {
+  border-color: var(--green);
+}
+
+.guide-symbol {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  justify-content: center;
+  color: var(--deep);
+  background: var(--tint);
+  border-radius: 9px;
+}
+
+.guide-tour[aria-current] .guide-symbol {
+  color: white;
+  background: var(--green);
+}
+
+.guide-info {
+  flex: 1;
+  display: grid;
+  gap: 4px;
+  color: #475569;
+  font-weight: 400;
+}
+
+.guide-info strong {
+  color: #172320;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.guide-meta,
+.guide-launch {
+  font-size: 12px;
+  color: var(--deep);
+  font-weight: 550;
+  gap: 5px;
+}
+
+.guide-center summary {
+  padding-top: 8px;
+  cursor: pointer;
+  font-weight: 550;
+}
+
+.guide-center dl {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.guide-center dd {
+  text-align: right;
+}
+
+.guide-center kbd {
+  display: inline-block;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-family: var(--mono);
+}
+
+@media (max-width: 480px) {
+  .guide-symbol {
+    display: none;
+  }
+
+  .guide-launch {
+    flex-direction: column;
+  }
+}

@@ -11,7 +11,6 @@ import {
   Phone,
   Search,
   SquarePen,
-  SquareTerminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -44,7 +43,6 @@ type Props = {
   openChat: (id?: string) => void;
   close: () => void;
   remove: (id: string) => void;
-  prompt: () => void;
   mobileOpen: boolean;
 };
 
@@ -60,7 +58,6 @@ export function Sidebar({
   openChat,
   close,
   remove,
-  prompt,
   mobileOpen,
 }: Props) {
   const [modal, show] = useState<Modal>(null);
@@ -118,7 +115,7 @@ export function Sidebar({
             <SquarePen />
             New chat
           </button>
-          <button onClick={search}>
+          <button className="search-chats" onClick={search}>
             <Search />
             Search chats<kbd>Ctrl K</kbd>
           </button>
@@ -168,10 +165,6 @@ export function Sidebar({
           ))}
         </section>
         <div className="nav-bottom">
-          <button onClick={prompt}>
-            <SquareTerminal />
-            System prompt
-          </button>
           <button onClick={() => show("support")}>
             <Headphones />
             Contact support

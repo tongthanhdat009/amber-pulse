@@ -61,7 +61,13 @@ function Document({ slug, back }: { slug: string; back: () => void }) {
   );
 }
 
-export function ArticleInspector({ initial }: { initial: string }) {
+export function ArticleInspector({
+  initial,
+  preview,
+}: {
+  initial: string;
+  preview?: number;
+}) {
   const [query, search] = useState("");
   const [status, filter] = useState("");
   const [selected, select] = useState(initial);
@@ -69,10 +75,15 @@ export function ArticleInspector({ initial }: { initial: string }) {
     data: articles = [],
     error,
     isPending,
-  } = useArticles(useDeferredValue(query), status);
+  } = useArticles(
+    useDeferredValue(preview === undefined ? query : ""),
+    preview === undefined ? status : "",
+  );
   const slug = selected || articles[0]?.slug || "";
+  const showArticle =
+    preview === undefined ? !!selected : preview === 3 && !!slug;
   return (
-    <section className={"panel inspector " + (selected ? "selected" : "")}>
+    <section className={"panel inspector " + (showArticle ? "selected" : "")}>
       <aside>
         <header>
           <label>
@@ -82,7 +93,7 @@ export function ArticleInspector({ initial }: { initial: string }) {
               placeholder="Search articles..."
               aria-label="Search articles"
               maxLength={180}
-              value={query}
+              value={preview === undefined ? query : ""}
               onChange={(e) => {
                 search(e.target.value);
                 select("");
@@ -99,7 +110,7 @@ export function ArticleInspector({ initial }: { initial: string }) {
             </span>
             <select
               aria-label="Filter status"
-              value={status}
+              value={preview === undefined ? status : ""}
               onChange={(e) => {
                 filter(e.target.value);
                 select("");

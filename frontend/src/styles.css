@@ -111,7 +111,6 @@ dialog header {
 }
 .icon-button,
 .view-button,
-.model,
 .return-chat {
   border-radius: 10px;
   height: 36px;
@@ -128,13 +127,10 @@ dialog header {
   height: 20px;
 }
 .model {
+  padding-inline: 10px;
   font-weight: 580;
   font-size: 16px;
   letter-spacing: -0.025em;
-}
-.model svg {
-  width: 15px;
-  color: var(--muted);
 }
 .view-button,
 .return-chat {
@@ -773,7 +769,6 @@ aside input {
   .model {
     font-size: 14px;
     padding-inline: 6px;
-    gap: 4px;
   }
   .view-button {
     width: 36px;
@@ -890,6 +885,10 @@ aside input {
   margin-inline: auto;
   width: min(100%, 1300px);
 }
+.utility-view:has(> .inspector) {
+  width: 100%;
+  padding: 0;
+}
 .metadata,
 .inspector aside header > div,
 .list small,
@@ -949,8 +948,7 @@ dialog input:focus {
 .answer,
 .markdown,
 .item,
-.reading pre,
-dialog code {
+.reading pre {
   overflow-wrap: anywhere;
 }
 .run h3 {
@@ -961,6 +959,18 @@ dialog code {
 .log-layout {
   display: grid;
   grid-template-columns: 32% 1fr;
+}
+.inspector {
+  grid-template-rows: minmax(0, 1fr);
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  overflow-wrap: anywhere;
+}
+.inspector .list,
+.inspector .reading {
+  flex: 1;
+  min-height: 0;
 }
 aside,
 .document,
@@ -1106,8 +1116,7 @@ select {
   color: var(--deep);
 }
 .reading pre,
-.run pre,
-dialog code {
+.run pre {
   white-space: pre-wrap;
   font-size: 12px;
   line-height: 1.7;
@@ -1231,12 +1240,6 @@ dialog header {
   margin-bottom: 20px;
   gap: 16px;
 }
-dialog code {
-  display: block;
-  background: #f1f5f9;
-  border-radius: 10px;
-  padding: 16px;
-}
 dialog p,
 dialog label {
   font-size: 13px;
@@ -1273,7 +1276,7 @@ dialog .primary {
   .log-layout {
     grid-template-columns: 1fr;
   }
-  .inspector:not(.selected) .document,
+  .inspector:not(.selected) > :not(aside),
   .inspector.selected aside {
     display: none;
   }
