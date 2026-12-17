@@ -1,0 +1,245 @@
+import json
+
+import pytest
+from app.api.main import create_app
+from app.db.models import Article, ArticleChunk
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from sqlmodel import Session
+
+STORE = "fileSearchStores/live"
+URL = "https://support.optisigns.com/hc/en-us/articles/123-guide"
+HASH = "a" * 64
+DOCUMENT = STORE + "/documents/part-two"
+METADATA = {
+    "source_url": URL,
+    "external_id": "123",
+    "slug": "123-guide",
+    "content_hash": HASH,
+    "part": "2",
+    "window": "400:60",
+    "optibot_store": STORE,
+}
+GUIDE_CHUNK = {
+    "retrievedContext": {
+        "title": "123-guide.part-0002.md",
+        "fileSearchStore": STORE,
+        "customMetadata": [
+            {"key": key, "stringValue": value} for key, value in METADATA.items()
+        ],
+    }
+}
+
+
+@pytest.fixture
+def client(settings):
+    settings.api_key = SecretStr("test")
+    settings.gemini_store_name = STORE
+    with TestClient(create_app(settings)) as client:
+        with Session(client.app.state.engine) as session:
+            row = Article(
+                external_id=123,
+                slug="123-guide",
+                title="Guide",
+                source_url=URL,
+                content_hash=HASH,
+                sync_status="synced",
+                chunk_count=2,
+                remote_file_id=STORE + "/documents/part-one",
+                markdown_content="Example",
+            )
+            session.add(row)
+            session.flush()
+            for name in (row.remote_file_id, DOCUMENT):
+                session.add(ArticleChunk(name=name, article_id=row.id))
+            session.commit()
+        yield client
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        None,
+        {"file_name": STORE + "/documents/not-published", "custom_metadata": METADATA},
+        {"file_name": "123-guide.part-0002.md"},
+        {"custom_metadata": {"source_url": URL}},
+        {"custom_metadata": {**METADATA, "content_hash": "b" * 64}},
+        {"custom_metadata": {**METADATA, "part": "3"}},
+        {"custom_metadata": {**METADATA, "window": "100:20"}},
+        {"custom_metadata": {**METADATA, "optibot_store": "fileSearchStores/other"}},
+    ],
+)
+def test_unverified_article_is_never_cited(client, respx_mock, reference):
+    annotations = [{"type": "file_citation", **reference}] if reference else []
+    part = {
+        "type": "text",
+        "text": f"Read [this guide]({URL}).\nArticle URL: {URL}",
+        "annotations": annotations,
+    }
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        json={
+            "id": "test",
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [part]}],
+        }
+    )
+    reply = client.post("/api/chat", json={"message": "How?"}).json()
+    assert reply["citations"] == []
+    assert URL not in reply["content_markdown"]
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"file_name": DOCUMENT},
+        {
+            "document_uri": STORE,
+            "file_name": "123-guide.part-0002.md",
+            "custom_metadata": METADATA,
+        },
+    ],
+)
+def test_stream_hides_links_until_validated(client, respx_mock, reference):
+    def delta(kind, **data):
+        return {"event_type": "step.delta", "index": 0, "delta": {"type": kind, **data}}
+
+    events = [
+        {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+        delta("text", text="Open "),
+        delta("text", text="Settings. htt"),
+        delta("text", text="ps://support.optisigns.com/made-up"),
+        delta("text", text=f"\nArticle URL: {URL}"),
+        delta(
+            "text_annotation_delta",
+            annotations=[{"type": "file_citation", **reference}],
+        ),
+        {"event_type": "interaction.completed", "interaction": {"status": "completed"}},
+    ]
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        headers={"Content-Type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+    stream = client.post(
+        "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
+    )
+    data = [
+        json.loads(line[6:])
+        for line in stream.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert "made-up" not in stream.text
+    assert "".join(part["text"] for part in data[:-1]) == "Open Settings. "
+    assert data[-1]["citations"] == [
+        {"url": URL, "title": "Guide", "slug": "123-guide"}
+    ]
+    assert data[-1]["content_markdown"] == "Open Settings.\n\nArticle URL: " + URL
+
+
+def test_search_without_annotations_rechecks_grounding(client, respx_mock):
+    events = [
+        {
+            "event_type": "step.start",
+            "index": 0,
+            "step": {"type": "file_search_result", "call_id": "search"},
+        },
+        {"event_type": "step.start", "index": 1, "step": {"type": "model_output"}},
+        {
+            "event_type": "step.delta",
+            "index": 1,
+            "delta": {"type": "text", "text": "Read https://support.optisigns.com/bad"},
+        },
+        {"event_type": "interaction.completed", "interaction": {"status": "completed"}},
+    ]
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        headers={"Content-Type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+    candidate = {
+        "content": {
+            "role": "model",
+            "parts": [
+                {"text": "Use [Settings][1].\n\n[1]: /hc/en-us/articles/made-up"}
+            ],
+        },
+        "groundingMetadata": {"groundingChunks": [GUIDE_CHUNK]},
+    }
+    respx_mock.post(url__regex=r".*:generateContent.*").respond(
+        json={"candidates": [candidate]}
+    )
+    stream = client.post(
+        "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
+    )
+    assert "/bad" not in stream.text
+    final = json.loads(stream.text.split("event: done\ndata: ")[1])
+    assert final["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
+
+
+def fallback_reply(client, respx_mock, *metadata):
+    respx_mock.post(url__regex=r".*/interactions.*").respond(
+        503, json={"error": {"message": "busy", "code": "service_unavailable"}}
+    )
+    candidates = [{"groundingMetadata": item} for item in metadata]
+    candidates[0]["content"] = {"role": "model", "parts": [{"text": "Use Settings."}]}
+    candidates[-1]["finishReason"] = "STOP"
+    if len(candidates) == 1:
+        respx_mock.post(url__regex=r".*:generateContent.*").respond(
+            json={"candidates": candidates}
+        )
+        return client.post("/api/chat", json={"message": "How?"}).json()
+
+    respx_mock.post(url__regex=r".*:streamGenerateContent.*").respond(
+        headers={"Content-Type": "text/event-stream"},
+        text="".join(
+            "data: " + json.dumps({"candidates": [candidate]}) + "\n\n"
+            for candidate in candidates
+        ),
+    )
+    stream = client.post(
+        "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
+    )
+    return json.loads(stream.text.split("event: done\ndata: ")[1])
+
+
+@pytest.mark.parametrize("mode", ["json", "stream", "split"])
+def test_fallback_cites_only_supported_fourth_article(client, respx_mock, mode):
+    chunks = []
+    with Session(client.app.state.engine) as session:
+        for number in range(120, 123):
+            name = f"{STORE}/documents/{number}"
+            session.add(
+                Article(
+                    external_id=number,
+                    slug=f"{number}-other",
+                    title="Other",
+                    source_url=f"https://support.optisigns.com/hc/en-us/articles/{number}-other",
+                    content_hash=f"{number:064x}",
+                    sync_status="synced",
+                    chunk_count=1,
+                    remote_file_id=name,
+                    markdown_content="Other",
+                )
+            )
+            chunks.append({"retrievedContext": {"documentName": name}})
+        session.commit()
+    chunks.append(GUIDE_CHUNK)
+    retrieved = {"groundingChunks": chunks}
+    supported = {"groundingSupports": [{"groundingChunkIndices": [3]}]}
+    frames = {
+        "json": [retrieved | supported],
+        "stream": [retrieved, retrieved | supported],
+        "split": [retrieved, supported],
+    }
+    result = fallback_reply(client, respx_mock, *frames[mode])
+    assert result["citations"] == [{"url": URL, "title": "Guide", "slug": "123-guide"}]
+    assert result["content_markdown"] == "Use Settings.\n\nArticle URL: " + URL
+
+
+@pytest.mark.parametrize("indices", [[], [-1], [1], [0, 9]])
+def test_fallback_rejects_invalid_supports(client, respx_mock, indices):
+    metadata = {
+        "groundingChunks": [GUIDE_CHUNK],
+        "groundingSupports": [{"groundingChunkIndices": indices}],
+    }
+    result = fallback_reply(client, respx_mock, metadata)
+    assert result["citations"] == []
+    assert URL not in result["content_markdown"]

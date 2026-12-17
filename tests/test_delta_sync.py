@@ -360,6 +360,50 @@ def test_prepare_retries_cleanup_after_rename(settings, engine, monkeypatch):
     assert (settings.articles / f"{renamed.slug}.md").exists()
 
 
+@pytest.mark.parametrize("title", ["Original", "Intermediate"])
+@pytest.mark.parametrize("remove", [False, True])
+def test_prepare_tracks_staged_markdown_over_published_article(
+    settings, engine, monkeypatch, title, remove
+):
+    def article(n, heading, body):
+        return clean(
+            {
+                "id": n,
+                "title": heading,
+                "html_url": f"https://optisigns.com/{n}",
+                "body": body,
+            }
+        )
+
+    old = article(31, "Original", "Published")
+    staged = article(31, title, "Prepared")
+    final = article(31, "Last", "Final")
+    store = Mock(name="store")
+    store.name = "fileSearchStores/test"
+    store.chunks.side_effect = lambda md: [md]
+    store.upload.side_effect = lambda doc, path: f"{store.name}/documents/{doc.slug}"
+    store.inventory.return_value = {}
+
+    def sync(docs):
+        with Session(engine) as session:
+            run = SyncRun(trigger_type="cli")
+            session.add(run)
+            session.commit()
+            assert apply_delta(session, run, settings, docs, store) == 0
+
+    sync([old])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: [staged])
+    prepare(engine, settings)
+    path = settings.articles / f"{staged.slug}.md"
+    assert path.read_bytes() == staged.markdown_content.encode()
+    with Session(engine) as session:
+        assert session.exec(select(Article)).one().content_hash == old.content_hash
+    settings.max_articles = 0
+    live = [article(i, "Guide", "Help") for i in range(1, 31)] if remove else [final]
+    sync(live)
+    assert {p.stem for p in settings.articles.glob("*.md")} == {d.slug for d in live}
+
+
 def test_cleanup_is_independent_for_successful_and_pending_articles(settings, engine):
     store = Mock()
     store.name = "fileSearchStores/kb"

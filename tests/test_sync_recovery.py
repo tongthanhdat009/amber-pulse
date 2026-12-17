@@ -1,0 +1,239 @@
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from app.db.models import Article, ArticleChunk, AssistantConfig, SyncRun, SyncRunItem
+from app.services.cleaner import clean
+from app.services.gemini_store import Store
+from app.services.sync_pipeline import apply_delta
+from google.genai import types
+from sqlmodel import Session, select
+
+
+def guide(number, body="Help"):
+    return clean(
+        {
+            "id": number,
+            "title": "Guide",
+            "body": body,
+            "html_url": f"https://optisigns.com/{number}",
+        }
+    )
+
+
+def sync(engine, settings, docs, store, expected_errors=0):
+    with Session(engine, expire_on_commit=False) as db:
+        run = SyncRun(trigger_type="cli")
+        db.add(run)
+        db.commit()
+        assert apply_delta(db, run, settings, docs, store) == expected_errors
+        return run
+
+
+@pytest.mark.parametrize(
+    ("body", "expected", "interrupted"), [("Short", 1, 1), ("word " * 760, 3, 2)]
+)
+def test_confirm_timed_out_chunk_once_across_worker_restarts(
+    settings, engine, body, expected, interrupted
+):
+    doc = guide(42, body)
+    client = Mock()
+    config = AssistantConfig(
+        model_name="test", file_search_store_name="fileSearchStores/test"
+    )
+    store = Store(client, config)
+    remote = []
+    store.stores.documents.list.return_value = remote
+
+    def upload(**kwargs):
+        name = f"{store.name}/documents/{len(remote) + 1}"
+        remote.append(
+            types.Document(
+                name=name,
+                state="STATE_PENDING",
+                custom_metadata=kwargs["config"]["custom_metadata"],
+            )
+        )
+        if len(remote) == interrupted:
+            raise TimeoutError()
+        remote[-1].state = "STATE_ACTIVE"
+        return types.UploadToFileSearchStoreOperation(
+            done=True,
+            response=types.UploadToFileSearchStoreResponse(document_name=name),
+        )
+
+    store.stores.upload_to_file_search_store.side_effect = upload
+    store.stores.documents.get.side_effect = lambda name: next(
+        d for d in remote if d.name == name
+    )
+    first = sync(engine, settings, [doc], store, 1)
+    assert first.chunks_embedded == interrupted - 1
+    waiting = sync(engine, settings, [doc], Store(client, config), 1)
+    assert waiting.chunks_embedded == 0
+    with Session(engine) as db:
+        assert db.exec(select(ArticleChunk)).all() == []
+    remote[-1].state = "STATE_ACTIVE"
+    recovered = sync(engine, settings, [doc], Store(client, config))
+    assert recovered.chunks_embedded == expected - first.chunks_embedded
+    assert recovered.uploaded_count == int(expected > interrupted)
+    assert "recovered 1" in recovered.log_output
+    assert recovered.added_count == 1
+    with Session(engine) as db:
+        item = db.exec(
+            select(SyncRunItem).where(SyncRunItem.sync_run_id == recovered.id)
+        ).one()
+        assert "recovered 1" in item.detail
+        assert set(db.exec(select(ArticleChunk.name))) == {d.name for d in remote}
+    skipped = sync(engine, settings, [doc], Store(client, config))
+    assert skipped.skipped_count == 1
+    assert skipped.chunks_embedded == skipped.uploaded_count == 0
+    assert len(remote) == expected
+
+
+@pytest.mark.parametrize("pending_on_change", [False, True])
+def test_late_upload_counted_once_after_article_changes(
+    engine, settings, pending_on_change
+):
+    first, revised = guide(42, "A"), guide(42, "B")
+    store = Mock()
+    store.name = "fileSearchStores/test"
+    store.chunks.side_effect = lambda md: [md]
+    remote = []
+    store.inventory.side_effect = lambda known: {42: remote}
+
+    def upload(doc, path):
+        item = types.Document(
+            name=f"{store.name}/documents/{len(remote)}",
+            state="STATE_ACTIVE",
+            custom_metadata=[{"key": "content_hash", "string_value": doc.content_hash}],
+        )
+        remote.append(item)
+        if doc == first:
+            item.state = "STATE_PENDING"
+            raise TimeoutError()
+        return item.name
+
+    store.upload.side_effect = upload
+    assert sync(engine, settings, [first], store, 1).chunks_embedded == 0
+    old = remote[0]
+    if not pending_on_change:
+        old.state = "STATE_ACTIVE"
+    changed = sync(engine, settings, [revised], store)
+    assert changed.uploaded_count == 1
+    assert changed.chunks_embedded == (1 if pending_on_change else 2)
+    if pending_on_change:
+        store.delete.assert_not_called()
+        old.state = "STATE_ACTIVE"
+        changed = sync(engine, settings, [revised], store)
+        assert changed.chunks_embedded == 1
+        assert changed.uploaded_count == 0
+        assert changed.skipped_count == 1
+    assert "recovered 1" in changed.log_output
+    store.delete.assert_called_once_with(old.name)
+    with Session(engine) as db:
+        assert db.exec(select(ArticleChunk.name)).one() == remote[1].name
+    remote.remove(old)
+    again = sync(engine, settings, [revised], store)
+    assert again.chunks_embedded == again.uploaded_count == 0
+    assert again.skipped_count == 1
+    assert store.upload.call_count == 2
+
+
+def test_removed_article_reconciles_only_matching_active_parts(engine, settings):
+    doc = guide(42)
+    store = Mock()
+    store.name = "fileSearchStores/test"
+    store.window_id = "400:60"
+    store.inventory.return_value = {}
+    store.chunks.return_value = ["one", "two"]
+    store.upload.side_effect = TimeoutError()
+    assert sync(engine, settings, [doc], store, 1).chunks_embedded == 0
+
+    def part(name, index="1", window="400:60"):
+        return types.Document(
+            name=f"{store.name}/documents/{name}",
+            state="STATE_ACTIVE",
+            custom_metadata=[
+                {"key": "content_hash", "string_value": doc.content_hash},
+                {"key": "window", "string_value": window},
+                {"key": "part", "string_value": index},
+            ],
+        )
+
+    late = part("late")
+    late.state = "STATE_PENDING"
+    remote = [late, part("other-part", "2"), part("other-window", window="300:30")]
+    store.inventory.side_effect = lambda known: {42: remote}
+    assert sync(engine, settings, [], store).chunks_embedded == 0
+    settings.max_articles = 0
+    store.chunks.side_effect = lambda md: [md]
+    store.upload.side_effect = lambda doc, path: f"{store.name}/documents/{doc.slug}"
+    remaining = [guide(i) for i in range(1, 31)]
+    assert sync(engine, settings, remaining, store).chunks_embedded == 30
+    assert {call.args[0] for call in store.delete.call_args_list} == {
+        remote[1].name,
+        remote[2].name,
+    }
+    late.state = "STATE_ACTIVE"
+    remote[:] = [late, part("duplicate")]
+    recovered = sync(engine, settings, [], store)
+    assert recovered.chunks_embedded == 1
+    assert recovered.uploaded_count == 0
+    assert sync(engine, settings, [], store).chunks_embedded == 0
+
+
+def test_unrelated_active_documents_are_not_counted_as_recoveries(engine, settings):
+    doc = guide(42)
+    store = Mock()
+    store.name = "fileSearchStores/initial"
+    store.inventory.return_value = {}
+    store.chunks.side_effect = lambda md: [md]
+    store.upload.side_effect = TimeoutError()
+    sync(engine, settings, [doc], store, 1)
+    store.name = "fileSearchStores/other"
+    existing = types.Document(
+        name=store.name + "/documents/existing",
+        state="STATE_ACTIVE",
+        custom_metadata=[{"key": "content_hash", "string_value": doc.content_hash}],
+    )
+    store.inventory.return_value = {42: [existing]}
+    imported = sync(engine, settings, [doc], store)
+    assert imported.added_count == 1
+    assert imported.chunks_embedded == imported.uploaded_count == 0
+    store.name = "fileSearchStores/initial"
+    existing.name = store.name + "/documents/recovered"
+    store.inventory.return_value = {42: [existing]}
+    recovered = sync(engine, settings, [doc], store)
+    assert recovered.updated_count == recovered.chunks_embedded == 1
+    assert recovered.uploaded_count == 0
+    assert store.upload.call_count == 1
+
+
+def test_full_scan_retries_markdown_cleanup_and_preserves_edits(
+    engine, settings, monkeypatch
+):
+    docs = [guide(i) for i in range(1, 33)]
+    store = Mock()
+    store.name = "fileSearchStores/test"
+    store.chunks.side_effect = lambda md: [md]
+    store.inventory.side_effect = lambda known: {}
+    store.upload.side_effect = lambda doc, path: (
+        f"{store.name}/documents/{doc.external_id}"
+    )
+    sync(engine, settings, docs, store)
+    stale = settings.articles / f"{docs[-1].slug}.md"
+    edited = settings.articles / f"{docs[-2].slug}.md"
+    edited.write_text("local edits")
+    remaining = docs[:-2]
+    sync(engine, settings, remaining, store)
+    assert stale.exists()
+    settings.max_articles = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", Mock(side_effect=PermissionError()))
+        sync(engine, settings, remaining, store, 1)
+    assert stale.exists()
+    with Session(engine) as db:
+        assert len(db.exec(select(Article)).all()) == 30
+    sync(engine, settings, remaining, store)
+    assert not stale.exists()
+    assert edited.read_text() == "local edits"
