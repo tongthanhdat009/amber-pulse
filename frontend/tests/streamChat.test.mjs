@@ -107,6 +107,21 @@ test("a retry after a dropped stream waits for done on a legacy server", async (
   assert.deepEqual(result, final);
 });
 
+test("an unverified reply cannot become a model turn", async (t) => {
+  serve(t, [
+    draft,
+    event("done", { status: "unverified", content_markdown: "", citations: [] }),
+  ]);
+  await assert.rejects(streamChat("How?", [], new AbortController().signal, assert.fail));
+});
+
+test("a conversational reply needs no citation or verified preview", async (t) => {
+  const reply = { content_markdown: "Bạn muốn hỏi gì về OptiSigns?", citations: [] };
+  serve(t, [event("done", reply)]);
+  const result = await streamChat("lolo", [], new AbortController().signal, assert.fail);
+  assert.deepEqual(result, reply);
+});
+
 test("an interrupted legacy reply never reaches the preview", async (t) => {
   serve(t, [draft, event("error", { detail: "Failed" })]);
   const previews = [];

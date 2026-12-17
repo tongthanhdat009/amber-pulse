@@ -57,6 +57,75 @@ def client(settings):
         yield client
 
 
+def uncited_reply(client, respx_mock, message, text, verdict, stream):
+    upstream = respx_mock.post(url__regex=r".*/interactions.*")
+    part = {"type": "text", "text": text}
+    if stream:
+        events = [
+            {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+            {"event_type": "step.delta", "index": 0, "delta": part},
+            {
+                "event_type": "interaction.completed",
+                "interaction": {"status": "completed"},
+            },
+        ]
+        upstream.respond(
+            headers={"Content-Type": "text/event-stream"},
+            text="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        )
+    else:
+        upstream.respond(
+            json={
+                "id": "test",
+                "status": "completed",
+                "steps": [{"type": "model_output", "content": [part]}],
+            }
+        )
+    respx_mock.post(url__regex=r".*:generateContent.*").respond(
+        json={
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"role": "model", "parts": [{"text": verdict}]},
+                }
+            ]
+        }
+    )
+    headers = {"Accept": "text/event-stream"} if stream else {}
+    response = client.post("/api/chat", json={"message": message}, headers=headers)
+    assert response.status_code == 200
+    if stream:
+        assert "event: delta" not in response.text and '"verified"' not in response.text
+        return json.loads(response.text.split("event: done\ndata: ")[1])
+    return response.json()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "message,text,verdict",
+    [
+        ("lolo", "What would you like help with in OptiSigns?", "CLARIFY"),
+        ("Chào bạn", "Chào bạn! Mình có thể giúp gì cho bạn?", "SOCIAL"),
+        ("World news?", "I can only help with OptiSigns questions.", "SCOPE"),
+    ],
+)
+def test_conversation_keeps_gemini_wording(
+    client, respx_mock, stream, message, text, verdict
+):
+    reply = uncited_reply(client, respx_mock, message, text, verdict, stream)
+    assert reply == {"content_markdown": text, "citations": []}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("verdict", ["BLOCK", "UNKNOWN"])
+def test_unsupported_claim_is_not_an_assistant_turn(
+    client, respx_mock, stream, verdict
+):
+    text = "Did you know OptiSigns is free forever?"
+    reply = uncited_reply(client, respx_mock, "Pricing?", text, verdict, stream)
+    assert reply == {"status": "unverified", "content_markdown": "", "citations": []}
+
+
 @pytest.mark.parametrize(
     "reference",
     [
