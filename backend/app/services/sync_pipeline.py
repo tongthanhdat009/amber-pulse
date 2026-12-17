@@ -529,6 +529,13 @@ def execute(engine: Engine, settings: Settings, run_id: int, lease: ExitStack) -
         return run.status == "success"
 
 
+def record_markdown_write(session: Session, doc: Document) -> PendingMarkdownWrite:
+    intent = PendingMarkdownWrite(slug=doc.slug, content_hash=doc.content_hash)
+    session.add(intent)
+    session.commit()
+    return intent
+
+
 def prepare_article(session: Session, directory: Path, doc: Document, started_at):
     row = session.exec(
         select(Article).where(Article.external_id == doc.external_id)
@@ -543,7 +550,10 @@ def prepare_article(session: Session, directory: Path, doc: Document, started_at
             draft = session.get(PendingMarkdownDelete, row.slug)
             if draft:
                 if matches_markdown(directory, draft):
-                    Document.model_validate(row, from_attributes=True).write(directory)
+                    original = Document.model_validate(row, from_attributes=True)
+                    restoration = record_markdown_write(session, original)
+                    original.write(directory)
+                    session.delete(restoration)
                 session.delete(draft)
         return
     publish_markdown(session, doc, directory)
@@ -560,11 +570,7 @@ def prepare(engine: Engine, settings: Settings):
         docs = discover(session, settings)
         try:
             for doc in docs:
-                intent = PendingMarkdownWrite(
-                    slug=doc.slug, content_hash=doc.content_hash
-                )
-                session.add(intent)
-                session.commit()
+                intent = record_markdown_write(session, doc)
                 prepare_article(session, settings.articles, doc, started_at)
                 session.delete(intent)
                 session.commit()

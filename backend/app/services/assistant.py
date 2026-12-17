@@ -24,6 +24,9 @@ CITATION = re.compile(
     r"Article[*_~]*[^\S\n]+[*_~]*URL[*_~]*[^\S\n]*:.*$"
 )
 PLAIN_LIST_ITEM = re.compile(rf"^\s*(?:[{BULLET_SYMBOLS}]|{MARKDOWN_MARKER}\s)")
+DOCUMENT_URI = re.compile(
+    r"(?:^|/)(fileSearchStores/[^/?#]+/documents/[^/?#]+)(?:[?#].*)?$"
+)
 ARTICLE_LINK = re.compile(r"""(?i)(?:https?://|www\.)[^\s)<>"'\]*]+""")
 LINK_DEFINITION = re.compile(r"(?m)^[ \t>]*\[[^\]\n]+\]:[ \t]*(?:\r?\n[ \t]*)?.*$")
 MARKDOWN_LINK = re.compile(r"!?\[([^\]\n]*)\](?:\([^)\n]*\)|\[[^\]\n]*\])")
@@ -135,6 +138,13 @@ class Sources:
         for chunk in supported_chunks(frames, self.unattributed):
             context = chunk.retrieved_context
             if context:
+                document = context.document_name
+                uri = DOCUMENT_URI.search(context.uri or "")
+                if uri:
+                    if document and document != uri[1]:
+                        self.references.clear()
+                        return
+                    document = uri[1]
                 fields = {
                     item.key: item.string_value
                     for item in context.custom_metadata or []
@@ -144,7 +154,7 @@ class Sources:
                         context.title,
                         fields,
                         context.file_search_store,
-                        context.document_name,
+                        document,
                     )
                 )
 
@@ -341,7 +351,8 @@ def inline_text(token: Token) -> str:
 
 def exceeds_bullet_limit(content: str) -> bool:
     # Parse the original indentation so normalization cannot create a code fence.
-    markdown = MarkdownIt("commonmark", {"html": False}).enable("strikethrough")
+    # Parse HTML tokens so their tags are ignored just as in the UI's skipHtml mode.
+    markdown = MarkdownIt("commonmark", {"html": True}).enable("strikethrough")
     tokens = markdown.parse(content)
     items = 0
     list_lines = set()

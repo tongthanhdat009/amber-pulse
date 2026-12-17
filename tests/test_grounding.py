@@ -210,7 +210,38 @@ def fallback_reply(client, respx_mock, *metadata, finish="STOP"):
     stream = client.post(
         "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
     )
-    return json.loads(stream.text.split("event: done\ndata: ")[1])
+    result = json.loads(stream.text.split("event: done\ndata: ")[1])
+    if not result["citations"]:
+        assert "event: delta" not in stream.text and '"verified"' not in stream.text
+    return result
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "uri,name,accepted",
+    [
+        (DOCUMENT, None, True),
+        (DOCUMENT, DOCUMENT, True),
+        (STORE + "/documents/part-three", None, False),
+        (STORE + "/documents/part-three", DOCUMENT, False),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/"
+            + STORE
+            + "/documents/part-three",
+            DOCUMENT,
+            False,
+        ),
+        ("fileSearchStores/other/documents/part-two", None, False),
+    ],
+)
+def test_grounding_checks_document_uri(client, respx_mock, stream, uri, name, accepted):
+    context = {**GUIDE_CHUNK["retrievedContext"], "uri": uri, "documentName": name}
+    frames = [{"groundingChunks": [{"retrievedContext": context}]}]
+    if stream:
+        frames.append({"groundingSupports": [{"groundingChunkIndices": [0]}]})
+    result = fallback_reply(client, respx_mock, *frames)
+    assert bool(result["citations"]) == accepted
+    assert ("Use Settings." in result["content_markdown"]) == accepted
 
 
 @pytest.mark.parametrize("mode", ["json", "stream", "split", "unattributed"])

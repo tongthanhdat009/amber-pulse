@@ -129,6 +129,8 @@ def test_formatted_citation_keeps_five_steps(client, respx_mock, stream, label):
         "&bull; Publish  \n" * 6,
         "&#8226; Publish  \n" * 6,
         "**•** Publish  \n" * 6,
+        "<strong>•</strong> Publish  \n" * 6,
+        "<span>&bull;</span> Publish  \n" * 6,
         "Intro\n\u00a0~~~\n" + "- Publish\n" * 6,
         "Intro\n\u00a0~~~\n" + "• Publish\n" * 6,
     ],

@@ -330,6 +330,52 @@ def test_prepare_retires_completed_rename_even_if_next_write_fails(
     assert not list(settings.articles.glob("*.tmp"))
 
 
+@pytest.mark.parametrize("edited", [False, True])
+def test_sync_after_interrupted_restoration(engine, settings, monkeypatch, edited):
+    original = guide(1, "Published")
+    renamed = guide(1, title="Renamed")
+    original_path = original.write(settings.articles)
+    with Session(engine) as db:
+        db.add(
+            Article(
+                **original.model_dump(), remote_file_id="remote", sync_status="synced"
+            )
+        )
+        db.commit()
+    batches = iter([[guide(1, "Draft")], [renamed]])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
+    prepare(engine, settings)
+    replace = Path.replace
+
+    def interrupt(path, target):
+        replace(path, target)
+        if target == original_path:
+            raise RuntimeError("restoration interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(RuntimeError, match="restoration interrupted"):
+            prepare(engine, settings)
+    assert original_path.read_bytes() == original.markdown_content.encode()
+    if edited:
+        original_path.write_text("local edit")
+    store = Mock()
+    store.name = "fileSearchStores/test"
+    store.chunks.side_effect = lambda md: [md]
+    store.inventory.return_value = {}
+    store.upload.return_value = f"{store.name}/documents/renamed"
+    sync(engine, settings, [renamed], store)
+    assert (settings.articles / "1-renamed.md").is_file()
+    if edited:
+        assert original_path.read_text() == "local edit"
+    else:
+        assert not original_path.exists()
+    with Session(engine) as db:
+        assert not db.exec(select(PendingMarkdownWrite)).all()
+        assert not db.exec(select(PendingMarkdownDelete)).all()
+    assert not list(settings.articles.glob("*.tmp"))
+
+
 def test_prepare_locked_database_never_writes_untracked_file(
     engine, settings, monkeypatch
 ):
