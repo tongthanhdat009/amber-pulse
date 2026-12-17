@@ -1,7 +1,12 @@
 import pytest
-from app.db.models import Article, AssistantConfig, SyncRun, SyncRunItem
+from alembic import command
+from alembic.config import Config
+from app.config import ROOT
+from app.db.models import Article, ArticleChunk, AssistantConfig, SyncRun, SyncRunItem
 from app.db.seed import initialize
-from app.db.session import database
+from app.db.session import database, migrate
+from app.services.sync_pipeline import publish_parts
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 
@@ -39,3 +44,44 @@ def test_in_memory(settings):
     initialize(engine, settings)
     with Session(engine) as session:
         assert session.exec(select(AssistantConfig)).one().max_overlap_tokens == 60
+
+
+def test_upgrade_only_numbers_documents_in_confirmed_order(settings):
+    engine = database(settings)
+    cfg = Config(str(ROOT / "backend/alembic.ini"))
+    with engine.begin() as connection:
+        cfg.attributes["connection"] = connection
+        command.upgrade(cfg, "0004")
+    with Session(engine) as db:
+        article = Article(
+            external_id=42,
+            slug="42-guide",
+            title="Guide",
+            source_url="https://support.optisigns.com/guide",
+            content_hash="a" * 64,
+            markdown_content="Guide",
+            sync_status="synced",
+            remote_file_id="z",
+            chunk_count=3,
+        )
+        db.add(article)
+        db.flush()
+        db.execute(
+            text("INSERT INTO article_chunks (article_id, name) VALUES (:id, :name)"),
+            [{"id": article.id, "name": name} for name in ("a", "z", "b")],
+        )
+        db.commit()
+    migrate(engine)
+    with Session(engine) as db:
+        article = db.exec(select(Article)).one()
+
+        def parts():
+            return {chunk.name: chunk.part for chunk in db.exec(select(ArticleChunk))}
+
+        assert parts() == {"z": 1, "a": None, "b": None}
+        publish_parts(db, article, ["z", "b", "a"], [])
+        db.commit()
+        assert parts() == {"z": 1, "b": 2, "a": 3}
+        publish_parts(db, article, ["z", "a", "c"], [])
+        db.commit()
+        assert parts() == {"z": 1, "a": 2, "c": 3}

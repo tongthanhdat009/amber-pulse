@@ -44,14 +44,15 @@ def client(settings):
                 source_url=URL,
                 content_hash=HASH,
                 sync_status="synced",
-                chunk_count=2,
+                chunk_count=3,
                 remote_file_id=STORE + "/documents/part-one",
                 markdown_content="Example",
             )
             session.add(row)
             session.flush()
-            for name in (row.remote_file_id, DOCUMENT):
-                session.add(ArticleChunk(name=name, article_id=row.id))
+            names = [row.remote_file_id, DOCUMENT, STORE + "/documents/part-three"]
+            for part, name in enumerate(names, 1):
+                session.add(ArticleChunk(name=name, article_id=row.id, part=part))
             session.commit()
         yield client
 
@@ -67,7 +68,7 @@ def client(settings):
         {"file_name": "123-guide.part-0002.md"},
         {"custom_metadata": {"source_url": URL}},
         {"custom_metadata": {**METADATA, "content_hash": "b" * 64}},
-        {"custom_metadata": {**METADATA, "part": "3"}},
+        {"custom_metadata": {**METADATA, "part": "4"}},
         {"custom_metadata": {**METADATA, "window": "100:20"}},
         {"custom_metadata": {**METADATA, "optibot_store": "fileSearchStores/other"}},
     ],
@@ -131,7 +132,8 @@ def test_stream_hides_links_until_validated(client, respx_mock, reference):
         if line.startswith("data: ")
     ]
     assert "made-up" not in stream.text
-    assert "".join(part["text"] for part in data[:-1]) == "Open Settings. "
+    assert data[:2] == [{"phase": "verifying"}, {"phase": "verified"}]
+    assert "".join(part["text"] for part in data[2:-1]) == "Open Settings."
     assert data[-1]["citations"] == [
         {"url": URL, "title": "Guide", "slug": "123-guide"}
     ]
@@ -174,8 +176,10 @@ def test_search_without_annotations_rechecks_grounding(client, respx_mock, finis
     stream = client.post(
         "/api/chat", json={"message": "How?"}, headers={"Accept": "text/event-stream"}
     )
-    assert "/bad" not in stream.text
+    assert "Read " not in stream.text and "/bad" not in stream.text
     if finish != "STOP":
+        assert "event: delta" not in stream.text
+        assert '"verified"' not in stream.text
         assert "event: error" in stream.text
         assert "event: done" not in stream.text
         return
@@ -263,6 +267,17 @@ def test_fallback_accepts_published_document_id_alone(client, respx_mock):
     context = {"retrievedContext": {"documentName": DOCUMENT}}
     result = fallback_reply(client, respx_mock, {"groundingChunks": [context]})
     assert result["citations"] == [{"url": URL, "title": "Guide", "slug": "123-guide"}]
+
+
+def test_fallback_rejects_crossed_chunk_ids_within_one_article(client, respx_mock):
+    context = {
+        **GUIDE_CHUNK["retrievedContext"],
+        "documentName": STORE + "/documents/part-three",
+    }
+    metadata = {"groundingChunks": [{"retrievedContext": context}]}
+    result = fallback_reply(client, respx_mock, metadata)
+    assert not result["citations"]
+    assert "Use Settings." not in result["content_markdown"]
 
 
 def test_fallback_does_not_publish_truncated_answer(client, respx_mock):

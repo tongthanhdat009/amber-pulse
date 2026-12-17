@@ -522,5 +522,13 @@ def test_resume_split_migration_and_reuse_active_parts(settings, engine):
         name=legacy, config={"force": True}
     )
     remote.pop(0)
+    with Session(engine) as db:
+        for chunk in db.exec(select(ArticleChunk)):
+            chunk.part = None
+        db.commit()
     assert sync(0, 0)[1] == names
+    with Session(engine) as db:
+        assert {c.part: c.name for c in db.exec(select(ArticleChunk))} == {
+            i: prefix + str(i) for i in range(1, 4)
+        }
     assert attempts == ["1", "2", "2", "3"]

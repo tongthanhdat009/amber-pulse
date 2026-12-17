@@ -42,8 +42,12 @@ class Article(SQLModel, table=True):
 
 class ArticleChunk(SQLModel, table=True):
     __tablename__ = "article_chunks"
+    __table_args__ = (
+        sa.Index("uq_article_chunk_part", "article_id", "part", unique=True),
+    )
     name: str = Field(primary_key=True)
     article_id: int = Field(foreign_key="articles.id", ondelete="CASCADE", index=True)
+    part: int | None = Field(default=None, ge=1)
 
 
 class PendingChunkUpload(SQLModel, table=True):

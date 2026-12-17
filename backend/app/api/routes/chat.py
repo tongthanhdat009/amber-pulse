@@ -1,5 +1,4 @@
 import json
-import re
 from collections import deque
 from contextlib import aclosing
 from datetime import UTC, datetime
@@ -28,13 +27,6 @@ from app.services.assistant import (
 from app.services.gemini_store import get_client
 
 router = APIRouter()
-LINK_MARKERS = ("https://", "http://", "www.", "article url:", "[", "<")
-LINK_START = re.compile("|".join(map(re.escape, LINK_MARKERS)), re.IGNORECASE)
-LINK_PREFIXES = sorted(
-    (marker[:size] for marker in LINK_MARKERS for size in range(1, len(marker))),
-    key=len,
-    reverse=True,
-)
 
 
 class Turn(BaseModel):
@@ -103,8 +95,6 @@ async def chat_stream(state, config, turns):
     yield ": connected\n\n"
     sources = Sources()
     parts = []
-    pending = ""
-    link_seen = False
 
     def finish():
         with Session(state.engine) as session:
@@ -117,24 +107,9 @@ async def chat_stream(state, config, turns):
                 aclosing(stream_text(upstream, config, turns, sources)) as stream,
             ):
                 async for text in stream:
+                    if not parts:
+                        yield event("status", {"phase": "verifying"})
                     parts.append(text)
-                    # File Search annotations arrive after the text, sometimes after a split URL.
-                    if link_seen:
-                        continue
-                    pending += text
-                    marker = LINK_START.search(pending)
-                    if marker:
-                        link_seen = True
-                        cut = marker.start()
-                    else:
-                        tail = pending.lower()
-                        hold = next(
-                            (len(p) for p in LINK_PREFIXES if tail.endswith(p)), 0
-                        )
-                        cut = len(pending) - hold
-                    if cut:
-                        yield event("delta", {"text": pending[:cut]})
-                        pending = pending[cut:]
                 # Interactions occasionally omits annotations even after a successful search.
                 if sources.search_completed and not sources.references:
                     result = await upstream.models.generate_content(
@@ -145,6 +120,11 @@ async def chat_stream(state, config, turns):
     except CHAT_ERRORS:
         yield event("error", {"detail": ERROR_MESSAGE})
         return
+    if result["citations"]:
+        yield event("status", {"phase": "verified"})
+        body = result["content_markdown"].partition("\n\nArticle URL: ")[0]
+        for line in body.splitlines(keepends=True):
+            yield event("delta", {"text": line})
     yield event("done", result)
 
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from google.genai._interactions import APIStatusError, APITimeoutError
 from google.genai.types import GroundingChunk, GroundingMetadata
+from markdown_it import MarkdownIt
 from sqlmodel import Session, select
 
 from app.config import Settings
@@ -63,18 +64,12 @@ class Source:
             window = f"{config.max_tokens_per_chunk}:{config.max_overlap_tokens}"
             if fields.get("window", window if document else None) != window:
                 return False
-            if document and "part" not in fields and not filename:
-                return True
-            part = fields.get("part") or ""
-            if (
-                not re.fullmatch(r"[1-9][0-9]{0,8}", part)
-                or int(part) > row.chunk_count
-            ):
+            if row.part is None or not 1 <= row.part <= row.chunk_count:
                 return False
-            if (part == "1") != (row.name == row.remote_file_id):
+            if fields.get("part", str(row.part) if document else None) != str(row.part):
                 return False
-            display_name = f"{row.slug}.part-{int(part):04d}.md"
-        elif "part" in fields or "window" in fields:
+            display_name = f"{row.slug}.part-{row.part:04d}.md"
+        elif "part" in fields or "window" in fields or (row.name and row.part != 1):
             return False
         return not filename or filename == display_name
 
@@ -256,7 +251,7 @@ async def stream_text(
                     raise ValueError("Gemini stream failed")
         raise ValueError("Gemini stream ended early")
     except (APIStatusError, APITimeoutError) as exc:
-        # Replaying a prompt after a visible delta would splice two different answers.
+        # Replaying after the first chunk would splice two answers in the buffer.
         if started or not can_retry(exc):
             raise
 
@@ -298,6 +293,7 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
             Article.title,
             Article.chunk_count,
             ArticleChunk.name,
+            ArticleChunk.part,
         )
         .outerjoin(ArticleChunk, ArticleChunk.article_id == Article.id)
         .where(
@@ -323,6 +319,12 @@ def citations_for(session: Session, config: AssistantConfig, sources: Sources):
     return list(citations.values())[:3]
 
 
+def exceeds_bullet_limit(content: str) -> bool:
+    markdown = re.sub(r"(?m)^([ \t>]*)•(?=[ \t])", r"\1-", content)
+    tokens = MarkdownIt("commonmark", {"html": False}).parse(markdown)
+    return sum(token.type == "list_item_open" for token in tokens) > 5
+
+
 def finalize_answer(
     session: Session, config: AssistantConfig, content: str, sources: Sources
 ):
@@ -336,6 +338,8 @@ def finalize_answer(
     content = LINK_DEFINITION.sub("", content)
     content = MARKDOWN_LINK.sub(r"\1", content)
     content = ARTICLE_LINK.sub("", content).strip()
+    if exceeds_bullet_limit(content):
+        content = "See the linked OptiSigns documentation for full details."
     for citation in citations:
         content += "\n\nArticle URL: " + citation["url"]
     return {"content_markdown": content, "citations": citations}

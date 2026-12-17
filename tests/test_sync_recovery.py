@@ -5,16 +5,16 @@ import pytest
 from app.db.models import Article, ArticleChunk, AssistantConfig, SyncRun, SyncRunItem
 from app.services.cleaner import clean
 from app.services.gemini_store import Store
-from app.services.sync_pipeline import apply_delta
+from app.services.sync_pipeline import apply_delta, prepare
 from google.genai import types
 from sqlmodel import Session, select
 
 
-def guide(number, body="Help"):
+def guide(number, body="Help", title="Guide"):
     return clean(
         {
             "id": number,
-            "title": "Guide",
+            "title": title,
             "body": body,
             "html_url": f"https://optisigns.com/{number}",
         }
@@ -237,3 +237,85 @@ def test_full_scan_retries_markdown_cleanup_and_preserves_edits(
     sync(engine, settings, remaining, store)
     assert not stale.exists()
     assert edited.read_text() == "local edits"
+
+
+@pytest.mark.parametrize(
+    "published,edited", [(False, False), (True, False), (True, True)]
+)
+def test_prepare_recovers_renames_after_repeated_interruptions(
+    engine, settings, monkeypatch, published, edited
+):
+    original = guide(1, title="Published")
+    if published:
+        original.write(settings.articles)
+        with Session(engine) as db:
+            db.add(
+                Article(
+                    **original.model_dump(),
+                    remote_file_id="remote",
+                    sync_status="synced",
+                )
+            )
+            db.commit()
+
+    blocked = settings.articles / "2-guide.md"
+    blocked.mkdir(parents=True)
+    renamed = guide(1, title="Renamed")
+    first, revised = guide(1, "First"), guide(1, "Revised")
+    batches = iter([[doc, guide(2)] for doc in (first, revised, renamed)])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
+    stale = settings.articles / "1-guide.md"
+    for doc in (first, revised):
+        with pytest.raises(OSError):
+            prepare(engine, settings)
+        assert stale.read_bytes() == doc.markdown_content.encode()
+
+    blocked.rmdir()
+    if edited:
+        stale.write_text("local edits")
+    prepare(engine, settings)
+    if edited:
+        assert stale.read_text() == "local edits"
+    else:
+        assert not stale.exists()
+    assert (
+        settings.articles / "1-renamed.md"
+    ).read_bytes() == renamed.markdown_content.encode()
+    with Session(engine) as db:
+        row = db.exec(select(Article).where(Article.external_id == 1)).one()
+        if published:
+            assert row.remote_file_id == "remote"
+            assert row.content_hash == original.content_hash
+        else:
+            assert row.content_hash == renamed.content_hash
+
+
+def test_prepare_failed_replace_preserves_previous_markdown(
+    engine, settings, monkeypatch
+):
+    previous = guide(1)
+    path = previous.write(settings.articles)
+    monkeypatch.setattr(
+        "app.services.sync_pipeline.discover", lambda *_: [guide(1, "New")]
+    )
+    monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError()))
+    with pytest.raises(PermissionError):
+        prepare(engine, settings)
+    assert path.read_bytes() == previous.markdown_content.encode()
+    assert list(settings.articles.iterdir()) == [path]
+
+
+def test_prepare_retires_completed_rename_even_if_next_write_fails(
+    engine, settings, monkeypatch
+):
+    old = guide(1)
+    renamed = guide(1, title="Renamed")
+    batches = iter([[old], [renamed, guide(2)]])
+    monkeypatch.setattr("app.services.sync_pipeline.discover", lambda *_: next(batches))
+    prepare(engine, settings)
+    (settings.articles / "2-guide.md").mkdir()
+    with pytest.raises(OSError):
+        prepare(engine, settings)
+    assert not (settings.articles / "1-guide.md").exists()
+    assert (settings.articles / "1-renamed.md").is_file()
+    assert not list(settings.articles.glob("*.tmp"))

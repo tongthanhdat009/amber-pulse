@@ -16,7 +16,10 @@ def articles(
 ):
     published = (
         select(func.count(ArticleChunk.name))
-        .where(ArticleChunk.article_id == Article.id)
+        .where(
+            ArticleChunk.article_id == Article.id,
+            ArticleChunk.part.between(1, Article.chunk_count),
+        )
         .scalar_subquery()
     )
     query = select(

@@ -172,16 +172,20 @@ def test_verified_chunks_require_the_complete_synced_article(settings):
         )
         session.add(row)
         session.flush()
-        session.add(ArticleChunk(name=row.remote_file_id, article_id=row.id))
+        session.add(ArticleChunk(name=row.remote_file_id, article_id=row.id, part=1))
         session.commit()
 
         def verified():
             return client.get("/api/articles").json()[0]["chunks_verified"]
 
         assert not verified()
-        session.add(
-            ArticleChunk(name="fileSearchStores/test/documents/2", article_id=row.id)
+        second = ArticleChunk(
+            name="fileSearchStores/test/documents/2", article_id=row.id
         )
+        session.add(second)
+        session.commit()
+        assert not verified()
+        second.part = 2
         session.commit()
         assert verified()
         row.sync_status = "failed"
@@ -266,8 +270,9 @@ def test_streaming_chat(settings, respx_mock):
             },
         ]
         data = send(c, events)
-        assert data[:2] == [{"text": "Xin\n"}, {"text": "chào"}]
-        assert data[2] == {
+        assert data[:2] == [{"phase": "verifying"}, {"phase": "verified"}]
+        assert data[2:-1] == [{"text": "Xin\n"}, {"text": "chào"}]
+        assert data[-1] == {
             "content_markdown": "Xin\nchào\n\nArticle URL: " + url,
             "citations": [{"url": url, "title": "Guide", "slug": "first"}],
         }
@@ -288,7 +293,11 @@ def test_streaming_chat(settings, respx_mock):
             if filenames == ["fileSearchStores/test/documents/a"]:
                 assert result == data
             else:
+                assert not any(
+                    "text" in part or part.get("phase") == "verified" for part in result
+                )
+                assert "Xin" not in result[-1]["content_markdown"]
                 assert result[-1]["citations"] == []
         interrupted = send(c, events[:-1])
-        assert interrupted[:2] == data[:2]
+        assert interrupted[:-1] == [{"phase": "verifying"}]
         assert "detail" in interrupted[-1]

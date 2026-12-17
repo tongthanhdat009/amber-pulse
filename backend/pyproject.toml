@@ -6,7 +6,7 @@ dependencies = [
   "alembic>=1.15,<2", "sqlmodel==0.0.50", "psycopg[binary]>=3.2,<4",
   "fastapi>=0.116,<1", "uvicorn>=0.34,<1", "pydantic-settings>=2.9,<3",
   "httpx>=0.28,<1", "beautifulsoup4>=4.13,<5", "markdownify>=1.2,<2",
-  "google-genai==2.34.0",
+  "google-genai==2.34.0", "markdown-it-py>=4,<5",
 ]
 
 [project.optional-dependencies]

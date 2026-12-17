@@ -153,12 +153,19 @@ def publish_parts(session: Session, row: Article, names: list[str], remote: list
     previous = session.exec(
         select(ArticleChunk).where(ArticleChunk.article_id == row.id)
     ).all()
-    current = set(names)
-    for part in previous:
-        if part.name not in current:
-            session.delete(part)
-    for name in current.difference(part.name for part in previous):
-        session.add(ArticleChunk(name=name, article_id=row.id))
+    current = {name: index for index, name in enumerate(names, 1)}
+    if len(current) != len(names):
+        raise ValueError("Duplicate document ID in article")
+    retained = set()
+    for chunk in previous:
+        if chunk.part is not None and current.get(chunk.name) == chunk.part:
+            retained.add(chunk.name)
+        else:
+            session.delete(chunk)
+    session.flush()
+    for name, index in current.items():
+        if name not in retained:
+            session.add(ArticleChunk(name=name, article_id=row.id, part=index))
     for item in remote:
         if item.name not in current and item.state != "STATE_PENDING":
             session.merge(PendingDocumentDelete(name=item.name))
@@ -495,26 +502,36 @@ def execute(engine: Engine, settings: Settings, run_id: int, lease: ExitStack) -
         return run.status == "success"
 
 
+def prepare_article(session: Session, directory: Path, doc: Document, started_at):
+    row = session.exec(
+        select(Article).where(Article.external_id == doc.external_id)
+    ).one_or_none()
+    if row and row.remote_file_id and row.content_hash != doc.content_hash:
+        doc.write(directory)
+        session.merge(
+            PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
+        )
+        return
+    publish_markdown(session, doc, directory)
+    if not row:
+        session.add(Article(**doc.model_dump(), created_at=started_at))
+    elif not row.remote_file_id:
+        update_article(session, row, doc)
+
+
 def prepare(engine: Engine, settings: Settings):
     with lock(engine, settings, SYNC_LOCK_ID), Session(engine) as session:
         started_at = now()
         docs = discover(session, settings)
-        for doc in docs:
-            row = session.exec(
-                select(Article).where(Article.external_id == doc.external_id)
-            ).one_or_none()
-            if row and row.remote_file_id and row.content_hash != doc.content_hash:
-                doc.write(settings.articles)
-                session.merge(
-                    PendingMarkdownDelete(slug=doc.slug, content_hash=doc.content_hash)
-                )
-                continue
-            publish_markdown(session, doc, settings.articles)
-            if not row:
-                session.add(Article(**doc.model_dump(), created_at=started_at))
-            elif not row.remote_file_id:
-                update_article(session, row, doc)
-        session.commit()
-        if cleanup_markdown(session, settings.articles, {doc.slug for doc in docs}):
+        try:
+            for doc in docs:
+                prepare_article(session, settings.articles, doc, started_at)
+                session.commit()
+        finally:
+            session.rollback()
+            failures = cleanup_markdown(
+                session, settings.articles, {doc.slug for doc in docs}
+            )
+        if failures:
             raise OSError("Could not remove superseded Markdown files")
         print(f"Prepared {len(docs)} Markdown articles")

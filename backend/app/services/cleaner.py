@@ -2,6 +2,7 @@ import re
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from unicodedata import normalize
 from urllib.parse import urlsplit
 
@@ -43,9 +44,12 @@ class Document(BaseModel, frozen=True):
     def write(self, directory: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{self.slug}.md"
-        tmp = path.with_suffix(".md.tmp")
-        tmp.write_bytes(self.markdown_content.encode())
-        tmp.replace(path)
+        with NamedTemporaryFile(
+            dir=directory, suffix=".md.tmp", delete_on_close=False
+        ) as tmp:
+            tmp.write(self.markdown_content.encode())
+            tmp.close()
+            Path(tmp.name).replace(path)
         return path
 
 
