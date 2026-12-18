@@ -15,6 +15,7 @@ import { sourceURL, type Config, type History } from "../../api";
 import { streamChat, type ChatProgress } from "../../api/streamChat";
 import { Mark } from "../layout/Sidebar";
 import MarkdownRenderer, { CopyButton } from "../markdown/MarkdownRenderer";
+import { createAnswerReveal } from "./answerReveal";
 
 const icons = [CirclePlay, Monitor, Columns2, Database];
 
@@ -33,16 +34,11 @@ type Pending = { question: string } & (
   | { phase: "interrupted"; message: string }
 );
 
-const AnswerBody = memo(function AnswerBody({ content }: { content: string }) {
-  return (
-    <MarkdownRenderer
-      text={content.replace(/^Article URL: .*$/gm, "")}
-      links={false}
-    />
-  );
-});
+function answerText(content: string) {
+  return content.replace(/^Article URL: .*$/gm, "").trimEnd();
+}
 
-function Answer({
+const Answer = memo(function Answer({
   turn,
   inspect,
 }: {
@@ -55,7 +51,7 @@ function Answer({
         <Mark />
         OptiBot
       </h3>
-      <AnswerBody content={turn.content} />
+      <MarkdownRenderer text={answerText(turn.content)} links={false} />
       {turn.citations.map(
         (citation) =>
           sourceURL(citation.url) && (
@@ -79,7 +75,7 @@ function Answer({
       </div>
     </article>
   );
-}
+});
 
 export function OptiBotChatView({
   config,
@@ -95,11 +91,13 @@ export function OptiBotChatView({
   const thread = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const follow = useRef(true);
+  const chatVisible = useRef(visible);
   const busy = !!pending && pending.phase !== "interrupted";
   const empty = !history.length && !pending;
 
   useLayoutEffect(() => () => active.current?.abort(), []);
   useLayoutEffect(() => {
+    chatVisible.current = visible;
     const area = input.current;
     if (area && visible) {
       area.style.height = "auto";
@@ -116,6 +114,12 @@ export function OptiBotChatView({
     const question = message.trim();
     if (!question || active.current || !config.chat_ready) return;
     const controller = new AbortController();
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const reveal = createAnswerReveal(
+      controller.signal,
+      (content) => setPending({ question, phase: "verified", content }),
+      () => !chatVisible.current || document.hidden || reducedMotion.matches,
+    );
     active.current = controller;
     follow.current = true;
     if (!retry) setDraft("");
@@ -126,8 +130,16 @@ export function OptiBotChatView({
         question,
         history,
         controller.signal,
-        (progress) => setPending({ question, ...progress }),
+        (progress) => {
+          if (progress.phase === "verifying") {
+            reveal.update("");
+            setPending({ question, phase: "verifying" });
+          } else {
+            reveal.update(answerText(progress.content));
+          }
+        },
       );
+      await reveal.finish(answerText(result.content_markdown));
       if (controller.signal.aborted) return;
       save([
         ...history.slice(-48),
@@ -147,6 +159,7 @@ export function OptiBotChatView({
           : "The connection was interrupted.";
       setPending({ question, phase: "interrupted", message: interruption });
     } finally {
+      reveal.cancel();
       if (active.current === controller) active.current = null;
     }
   }
@@ -202,7 +215,7 @@ export function OptiBotChatView({
                     OptiBot
                   </h3>
                   {pending.phase === "verified" && (
-                    <AnswerBody content={pending.content} />
+                    <MarkdownRenderer text={pending.content} links={false} />
                   )}
                   {busy && (
                     <div className="generating" role="status">

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { runnerImport } from "vite";
+import { createAnswerReveal } from "../src/components/chat/answerReveal.ts";
 
 const path = fileURLToPath(new URL("../src/api/streamChat.ts", import.meta.url));
 const { module } = await runnerImport(path, { configFile: false });
@@ -145,4 +146,66 @@ test("Stop discards queued events even in the same network read", async (t) => {
     { name: "AbortError" },
   );
   assert.deepEqual(previews, [{ phase: "verifying" }]);
+});
+
+function recordReveal(t, immediate = () => false) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const controller = new AbortController();
+  const frames = [];
+  const reveal = createAnswerReveal(
+    controller.signal,
+    (text) => frames.push(text),
+    immediate,
+  );
+  return { controller, reveal, frames };
+}
+
+test("verified deltas and done in a single read still reveal the answer gradually", async (t) => {
+  const text = "Open **Files and Assets** and choose YouTube. ".repeat(40);
+  serve(t, [
+    draft,
+    verified,
+    event("delta", { text }),
+    event("done", { ...final, content_markdown: text }),
+  ]);
+  const { controller, reveal, frames } = recordReveal(t);
+  const result = await streamChat("How?", [], controller.signal, (progress) =>
+    reveal.update(progress.content),
+  );
+  const finished = reveal.finish(result.content_markdown);
+  t.mock.timers.tick(0);
+  assert.ok(frames[0].length > 0 && frames[0].length < text.length);
+  for (let elapsed = 0; elapsed < 2600; elapsed += 40) t.mock.timers.tick(40);
+  assert.equal(frames.at(-1), text);
+  await finished;
+  assert.ok(frames.length > 2);
+  for (const [index, frame] of frames.entries()) {
+    assert.ok(text.startsWith(frame));
+    assert.ok(!index || frame.length > frames[index - 1].length);
+    assert.ok(!frame.replaceAll("**Files and Assets**", "").includes("*"));
+  }
+});
+
+test("a done-only answer respects graphemes and Stop cancels pending frames", async (t) => {
+  const { controller, reveal, frames } = recordReveal(t);
+  const emoji = "👩🏽‍💻";
+  const finished = reveal.finish(emoji.repeat(10));
+  t.mock.timers.tick(0);
+  assert.deepEqual(frames, [emoji]);
+  controller.abort();
+  await finished;
+  t.mock.timers.tick(3000);
+  assert.deepEqual(frames, [emoji]);
+});
+
+test("hidden chat or reduced motion immediately flushes the canonical answer", async (t) => {
+  let immediate = false;
+  const { reveal, frames } = recordReveal(t, () => immediate);
+  reveal.update("An earlier verified response");
+  t.mock.timers.tick(0);
+  immediate = true;
+  await reveal.finish("The final response");
+  t.mock.timers.tick(3000);
+  assert.equal(frames.length, 2);
+  assert.equal(frames.at(-1), "The final response");
 });
