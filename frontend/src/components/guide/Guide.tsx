@@ -27,6 +27,11 @@ export function useGuide(page: Screen, last: History[number] | undefined) {
   const [completed, update] = useState(readProgress);
   const [phone, setPhone] = useState(phoneLayout.matches);
   useEffect(() => {
+    const dismiss = () => set(null);
+    window.addEventListener("popstate", dismiss);
+    return () => window.removeEventListener("popstate", dismiss);
+  }, []);
+  useEffect(() => {
     const resize = () => setPhone(phoneLayout.matches);
     phoneLayout.addEventListener("change", resize);
     return () => phoneLayout.removeEventListener("change", resize);

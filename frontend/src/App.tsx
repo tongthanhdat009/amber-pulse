@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   QueryClient,
@@ -14,6 +14,7 @@ import {
   SquarePen,
 } from "lucide-react";
 import { date, useConfig, useRuns } from "./api";
+import { pathFor, readRoute } from "./navigation";
 import { Sidebar, type Screen } from "./components/layout/Sidebar";
 import { useChats } from "./components/chat/useChats";
 import { OptiBotChatView } from "./components/chat/OptiBotChatView";
@@ -27,9 +28,19 @@ import { useGuide } from "./components/guide/Guide";
 
 const narrow = window.matchMedia("(max-width: 880px)");
 
+function currentRoute() {
+  const route = readRoute(location.pathname);
+  // A reply can finish while the user is viewing another page. The old /chat
+  // entry still knows which draft is now saved, even after reloading the page.
+  if (!route.chatId && history.state?.chatId)
+    route.chatId = history.state.chatId;
+  return route;
+}
+
 function App() {
-  const [page, select] = useState<Screen>({ kind: "Chat" });
-  const chat = useChats();
+  const [initial] = useState(currentRoute);
+  const [page, select] = useState(initial.page);
+  const chat = useChats(initial.chatId);
   const guide = useGuide(page, chat.current?.history.at(-1));
   const tour = guide.active?.id;
   const screen: Screen =
@@ -60,13 +71,41 @@ function App() {
     return () => narrow.removeEventListener("change", reset);
   }, []);
 
-  function navigate(next: Screen) {
+  // A first reply or a deletion changes the current URL without adding a step.
+  useLayoutEffect(() => {
+    const path = pathFor(page, chat.current?.id);
+    if (location.pathname !== path || history.state?.chatId !== chat.id)
+      history.replaceState(
+        { chatId: chat.id },
+        "",
+        path + location.search + location.hash,
+      );
+  }, [page, chat.current?.id, chat.id]);
+
+  const { select: selectChat } = chat;
+  useEffect(() => {
+    function restore() {
+      const route = currentRoute();
+      selectChat(route.chatId);
+      select(route.page);
+      openMobile(false);
+    }
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [selectChat]);
+
+  function navigate(
+    next: Screen,
+    threadId: string | null = chat.current?.id ?? null,
+  ) {
+    const target = pathFor(next, threadId);
+    if (target !== location.pathname) history.pushState(null, "", target);
     select(next);
     openMobile(false);
   }
   function openChat(id?: string) {
-    chat.select(id ?? crypto.randomUUID());
-    navigate({ kind: "Chat" });
+    selectChat(id);
+    navigate({ kind: "Chat" }, id ?? null);
   }
   function closeSidebar() {
     if (narrow.matches) openMobile(false);
@@ -205,7 +244,8 @@ function App() {
             hidden={screen.kind !== "Knowledge Base"}
           >
             <ArticleInspector
-              initial={page.kind === "Knowledge Base" ? page.slug : ""}
+              selected={page.kind === "Knowledge Base" ? page.slug : ""}
+              select={(slug) => navigate({ kind: "Knowledge Base", slug })}
               preview={tour === "articles" ? guide.active?.index : undefined}
             />
           </div>

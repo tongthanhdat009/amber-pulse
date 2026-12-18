@@ -69,6 +69,12 @@ export function Sidebar({
   }
 
   useEffect(() => {
+    const dismiss = () => show(null);
+    window.addEventListener("popstate", dismiss);
+    return () => window.removeEventListener("popstate", dismiss);
+  }, []);
+
+  useEffect(() => {
     function handleKey(event: KeyboardEvent) {
       if (document.querySelector("dialog[open]")) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {

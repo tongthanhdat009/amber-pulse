@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test tests/guide.test.mjs tests/streamChat.test.mjs",
+    "test": "node --test tests/guide.test.mjs tests/navigation.test.mjs tests/streamChat.test.mjs",
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {

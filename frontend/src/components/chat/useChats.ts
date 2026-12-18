@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { z } from "zod";
 import { messages, type History } from "../../api";
 
@@ -37,19 +37,31 @@ function readChats() {
   return saved.sort((a, b) => b.updated - a.updated);
 }
 
-function initialId() {
+function sessionId() {
   try {
-    return sessionStorage.getItem(activeKey) || crypto.randomUUID();
+    return sessionStorage.getItem(activeKey);
   } catch {
-    return crypto.randomUUID();
+    return null;
   }
 }
 
-export function useChats() {
+function savedOrNew(chats: Thread[], requested?: string | null) {
+  return chats.find((chat) => chat.id === requested)?.id ?? crypto.randomUUID();
+}
+
+export function useChats(initialChatId?: string | null) {
   const [chats, setChats] = useState(readChats);
-  const [id, select] = useState(initialId);
+  const [id, setId] = useState(() =>
+    savedOrNew(chats, initialChatId === undefined ? sessionId() : initialChatId),
+  );
   const [storageError, setStorageError] = useState(false);
   const current = chats.find((chat) => chat.id === id);
+  const select = useCallback(
+    (requested?: string | null) => {
+      if (requested !== id) setId(savedOrNew(chats, requested));
+    },
+    [chats, id],
+  );
 
   useEffect(() => {
     try {
@@ -61,12 +73,15 @@ export function useChats() {
 
   useEffect(() => {
     function refresh(e: StorageEvent) {
-      if (!e.key || e.key.startsWith(prefix) || e.key === previousKey)
-        setChats(readChats());
+      if (e.key && !e.key.startsWith(prefix) && e.key !== previousKey) return;
+      const saved = readChats();
+      setChats(saved);
+      if (current && !saved.some((chat) => chat.id === current.id))
+        setId(crypto.randomUUID());
     }
     window.addEventListener("storage", refresh);
     return () => window.removeEventListener("storage", refresh);
-  }, []);
+  }, [current]);
 
   function save(history: History) {
     const item = { id, updated: Date.now(), history };
@@ -81,7 +96,7 @@ export function useChats() {
 
   function remove(target: string) {
     setChats((rows) => rows.filter((chat) => chat.id !== target));
-    if (target === id) select(crypto.randomUUID());
+    if (target === id) select();
     try {
       if (target === "previous") localStorage.removeItem(previousKey);
       localStorage.removeItem(prefix + target);

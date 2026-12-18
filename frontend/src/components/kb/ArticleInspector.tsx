@@ -66,15 +66,16 @@ function Document({ slug, back }: { slug: string; back: () => void }) {
 }
 
 export function ArticleInspector({
-  initial,
+  selected,
+  select,
   preview,
 }: {
-  initial: string;
+  selected: string;
+  select: (slug: string) => void;
   preview?: number;
 }) {
   const [query, search] = useState("");
   const [status, filter] = useState("");
-  const [selected, select] = useState(initial);
   const {
     data: articles = [],
     error,
